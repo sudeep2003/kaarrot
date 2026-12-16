@@ -1,0 +1,3 @@
+*.sql text eol=lf
+
+apps/registry/public/** -text

@@ -1,0 +1,13 @@
+[package]
+name = "kaarrot-depcheck"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Test-only cargo-metadata dependency-graph assertions, shared by every crate/binary's no_runtime_deps guard."
+
+[dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

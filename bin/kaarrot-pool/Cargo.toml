@@ -1,0 +1,22 @@
+[package]
+name = "kaarrot-pool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dynamic PHP worker pool — supervises php-cgi workers behind one port and sizes the pool to live load. Used where the PHP distribution ships no process manager of its own."
+
+[[bin]]
+name = "kaarrot-pool"
+path = "src/main.rs"
+
+[dependencies]
+tokio.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

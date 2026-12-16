@@ -1,0 +1,2951 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::doc_markdown
+)]
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Empty};
+use hyper::Request;
+use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+
+use kaarrot_core::domain::{PhpVersion, RouterConfig, Site, SiteRouter, Tld};
+use kaarrot_proxy::{Backend, BackendResolver, ProxyClientTls, ProxyError, ProxyServer};
+
+fn test_client_tls() -> Arc<ProxyClientTls> {
+    let local = ProxyClientTls::no_verify_config().unwrap();
+    let public = ProxyClientTls::no_verify_config().unwrap();
+    Arc::new(ProxyClientTls::new(local, public))
+}
+
+struct StaticResolver {
+    backend: Backend,
+}
+
+#[async_trait]
+impl BackendResolver for StaticResolver {
+    async fn backend_for(&self, _site: &Site) -> Result<Backend, ProxyError> {
+        Ok(self.backend.clone())
+    }
+
+    async fn allows_direct_script_execution(&self, _site: &Site) -> bool {
+        true
+    }
+}
+
+struct NonWordPressResolver {
+    backend: Backend,
+}
+
+#[async_trait]
+impl BackendResolver for NonWordPressResolver {
+    async fn backend_for(&self, _site: &Site) -> Result<Backend, ProxyError> {
+        Ok(self.backend.clone())
+    }
+}
+
+#[derive(Debug)]
+struct StubCertStore;
+impl kaarrot_proxy::CertStore for StubCertStore {
+    fn certified_key(&self, _: &str) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        None
+    }
+}
+
+struct NoLoginTokens;
+impl kaarrot_proxy::LoginTokenConsumer for NoLoginTokens {
+    fn consume(&self, _site: &str, _token: &str) -> Option<String> {
+        None
+    }
+}
+
+struct OneShotLoginToken {
+    site: &'static str,
+    token: &'static str,
+    target_user: &'static str,
+    consumed: std::sync::atomic::AtomicBool,
+}
+impl kaarrot_proxy::LoginTokenConsumer for OneShotLoginToken {
+    fn consume(&self, site: &str, token: &str) -> Option<String> {
+        if self
+            .consumed
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return None;
+        }
+        (site == self.site && token == self.token).then(|| self.target_user.to_owned())
+    }
+}
+
+async fn run_fake_fcgi(
+    listener: TcpListener,
+    stdout_payload: Vec<u8>,
+    captured_params: Arc<tokio::sync::Mutex<HashMap<String, String>>>,
+) {
+    let (mut conn, _) = listener.accept().await.unwrap();
+    let mut params_buf: Vec<u8> = Vec::new();
+    loop {
+        let mut header = [0u8; 8];
+        if conn.read_exact(&mut header).await.is_err() {
+            break;
+        }
+        let record_type = header[1];
+        let content_len = u16::from_be_bytes([header[4], header[5]]) as usize;
+        let padding = header[6] as usize;
+        let mut content = vec![0u8; content_len];
+        if content_len > 0 {
+            conn.read_exact(&mut content).await.unwrap();
+        }
+        if padding > 0 {
+            let mut pad = vec![0u8; padding];
+            conn.read_exact(&mut pad).await.unwrap();
+        }
+        if record_type == 4 {
+            if content.is_empty() {
+            } else {
+                params_buf.extend_from_slice(&content);
+            }
+        } else if record_type == 5 && content.is_empty() {
+            break;
+        }
+    }
+
+    let parsed = decode_params(&params_buf);
+    {
+        let mut guard = captured_params.lock().await;
+        *guard = parsed;
+    }
+
+    write_record(&mut conn, 6  , &stdout_payload).await;
+    write_record(&mut conn, 6  , &[]).await;
+    write_record(
+        &mut conn,
+        3,
+        &[0, 0, 0, 0, 0, 0, 0, 0],
+    )
+    .await;
+    let _ = conn.shutdown().await;
+}
+
+async fn write_record(conn: &mut TcpStream, record_type: u8, content: &[u8]) {
+    let len = u16::try_from(content.len()).unwrap();
+    let header: [u8; 8] = [
+        1,
+        record_type,
+        0,
+        1,
+        (len >> 8) as u8,
+        (len & 0xFF) as u8,
+        0,
+        0,
+    ];
+    conn.write_all(&header).await.unwrap();
+    if !content.is_empty() {
+        conn.write_all(content).await.unwrap();
+    }
+}
+
+fn decode_params(buf: &[u8]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let mut idx = 0;
+    while idx < buf.len() {
+        let (name_len, used) = read_len(&buf[idx..]);
+        idx += used;
+        let (value_len, used) = read_len(&buf[idx..]);
+        idx += used;
+        let name = String::from_utf8_lossy(&buf[idx..idx + name_len]).to_string();
+        idx += name_len;
+        let value = String::from_utf8_lossy(&buf[idx..idx + value_len]).to_string();
+        idx += value_len;
+        out.insert(name, value);
+    }
+    out
+}
+
+fn read_len(buf: &[u8]) -> (usize, usize) {
+    if buf[0] & 0x80 == 0 {
+        (buf[0] as usize, 1)
+    } else {
+        let v = u32::from_be_bytes([buf[0] & 0x7F, buf[1], buf[2], buf[3]]);
+        (v as usize, 4)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_forwards_to_fcgi_backend() {
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let captured_for_fake = captured.clone();
+    let stdout_payload = b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nhello".to_vec();
+    let fake_task = tokio::spawn(run_fake_fcgi(
+        fcgi_listener,
+        stdout_payload,
+        captured_for_fake,
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let tld = Tld::new("test").unwrap();
+    let cfg = RouterConfig::with_tld(tld);
+    let mut router = SiteRouter::new(cfg);
+    let site = Site::linked("app", PathBuf::from("/srv/www/app"), PhpVersion::new(8, 3)).unwrap();
+    router.insert(site).unwrap();
+    let router = Arc::new(tokio::sync::RwLock::new(router));
+
+    let resolver = Arc::new(StaticResolver {
+        backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+    });
+
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let _ = ProxyServer::serve::<_, StubCertStore, _, _>(
+            proxy_listener,
+            None,
+            router,
+            resolver,
+            Arc::new(NoLoginTokens),
+            None,
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+
+    let response_body = client_get(proxy_addr, "app.test", "/foo?bar=1").await;
+    assert_eq!(response_body, b"hello");
+
+    let params = captured.lock().await.clone();
+    assert_eq!(
+        params.get("REQUEST_METHOD").map(String::as_str),
+        Some("GET")
+    );
+    assert_eq!(
+        params.get("REQUEST_URI").map(String::as_str),
+        Some("/foo?bar=1")
+    );
+    assert_eq!(
+        params.get("SCRIPT_NAME").map(String::as_str),
+        Some("/index.php")
+    );
+    assert!(params
+        .get("SCRIPT_FILENAME")
+        .unwrap()
+        .ends_with("/index.php"));
+    assert_eq!(params.get("PATH_INFO").map(String::as_str), Some("/foo"));
+    assert_eq!(
+        params.get("QUERY_STRING").map(String::as_str),
+        Some("bar=1")
+    );
+    assert_eq!(
+        params.get("SERVER_NAME").map(String::as_str),
+        Some("app.test")
+    );
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+    let _ = fake_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn valid_login_token_adds_auto_prepend_and_strips_token_from_query() {
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let captured_for_fake = captured.clone();
+    let stdout_payload = b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nadmin".to_vec();
+    let fake_task = tokio::spawn(run_fake_fcgi(
+        fcgi_listener,
+        stdout_payload,
+        captured_for_fake,
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let tld = Tld::new("test").unwrap();
+    let cfg = RouterConfig::with_tld(tld);
+    let mut router = SiteRouter::new(cfg);
+    let site = Site::linked(
+        "blog",
+        PathBuf::from("/srv/www/blog"),
+        PhpVersion::new(8, 3),
+    )
+    .unwrap();
+    router.insert(site).unwrap();
+    let router = Arc::new(tokio::sync::RwLock::new(router));
+
+    let resolver = Arc::new(StaticResolver {
+        backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+    });
+    let login_tokens = Arc::new(OneShotLoginToken {
+        site: "blog",
+        token: "sekrit",
+        target_user: "editor",
+        consumed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let prepend_path = PathBuf::from("/opt/kaarrot/wordpress-autologin-prepend.php");
+
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let _ = ProxyServer::serve::<_, StubCertStore, _, _>(
+            proxy_listener,
+            None,
+            router,
+            resolver,
+            login_tokens,
+            Some(prepend_path),
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+
+    let response_body = client_get(
+        proxy_addr,
+        "blog.test",
+        "/wp-admin/?kaarrot_login_token=sekrit",
+    )
+    .await;
+    assert_eq!(response_body, b"admin");
+
+    let params = captured.lock().await.clone();
+    assert_eq!(
+        params.get("PHP_VALUE").map(String::as_str),
+        Some("auto_prepend_file=/opt/kaarrot/wordpress-autologin-prepend.php")
+    );
+    assert_eq!(
+        params.get("KAARROT_LOGIN_USER").map(String::as_str),
+        Some("editor")
+    );
+    assert_eq!(
+        params.get("REQUEST_URI").map(String::as_str),
+        Some("/wp-admin/")
+    );
+    assert_eq!(params.get("QUERY_STRING").map(String::as_str), Some(""));
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+    let _ = fake_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secure_site_redirect_does_not_consume_login_token() {
+    let proxy_http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_http_addr = proxy_http_listener.local_addr().unwrap();
+    let https_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+    let tld = Tld::new("test").unwrap();
+    let cfg = RouterConfig::with_tld(tld);
+    let mut router = SiteRouter::new(cfg);
+    let mut site = Site::linked(
+        "blog",
+        PathBuf::from("/srv/www/blog"),
+        PhpVersion::new(8, 3),
+    )
+    .unwrap();
+    site.set_secure(true);
+    router.insert(site).unwrap();
+    let router = Arc::new(tokio::sync::RwLock::new(router));
+
+    let resolver = Arc::new(StaticResolver {
+        backend: Backend::PhpFpmTcp {
+            addr: "127.0.0.1:1".parse().unwrap(),
+        },
+    });
+    let login_tokens = Arc::new(OneShotLoginToken {
+        site: "blog",
+        token: "sekrit",
+        target_user: "editor",
+        consumed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let login_tokens_for_assert = login_tokens.clone();
+
+    let https = kaarrot_proxy::HttpsBinding {
+        listener: https_listener,
+        public_port: Arc::new(std::sync::atomic::AtomicU16::new(8443)),
+        cert_store: Arc::new(StubCertStore),
+    };
+
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let _ = ProxyServer::serve(
+            proxy_http_listener,
+            Some(https),
+            router,
+            resolver,
+            login_tokens,
+            None,
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+
+    let (status, location) = client_get_status_and_location(
+        proxy_http_addr,
+        "blog.test",
+        "/wp-admin/?kaarrot_login_token=sekrit",
+    )
+    .await;
+    assert_eq!(status, 301);
+    assert_eq!(
+        location.as_deref(),
+        Some("https://blog.test:8443/wp-admin/?kaarrot_login_token=sekrit"),
+        "the token must still be in the redirect Location, untouched"
+    );
+    assert!(
+        !login_tokens_for_assert
+            .consumed
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "the 301 redirect must never consume the token"
+    );
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn unknown_host_returns_404() {
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let tld = Tld::new("test").unwrap();
+    let cfg = RouterConfig::with_tld(tld);
+    let router = Arc::new(tokio::sync::RwLock::new(SiteRouter::new(cfg)));
+    let resolver = Arc::new(StaticResolver {
+        backend: Backend::PhpFpmTcp {
+            addr: "127.0.0.1:1".parse().unwrap(),
+        },
+    });
+
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let _ = ProxyServer::serve::<_, StubCertStore, _, _>(
+            proxy_listener,
+            None,
+            router,
+            resolver,
+            Arc::new(NoLoginTokens),
+            None,
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+
+    let status = client_get_status(proxy_addr, "missing.test", "/").await;
+    assert_eq!(status, 404);
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn missing_host_header_returns_400() {
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let tld = Tld::new("test").unwrap();
+    let cfg = RouterConfig::with_tld(tld);
+    let router = Arc::new(tokio::sync::RwLock::new(SiteRouter::new(cfg)));
+    let resolver = Arc::new(StaticResolver {
+        backend: Backend::PhpFpmTcp {
+            addr: "127.0.0.1:1".parse().unwrap(),
+        },
+    });
+
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let _ = ProxyServer::serve::<_, StubCertStore, _, _>(
+            proxy_listener,
+            None,
+            router,
+            resolver,
+            Arc::new(NoLoginTokens),
+            None,
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+
+    let mut s = TcpStream::connect(proxy_addr).await.unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), s.read_to_end(&mut buf)).await;
+    let resp = String::from_utf8_lossy(&buf);
+    assert!(resp.contains("400"), "expected 400, got: {resp}");
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn static_file_is_served_without_touching_fcgi() {
+    let docroot = tempfile::tempdir().unwrap();
+    let favicon = b"\x00\x00\x01\x00 fake-ico-bytes";
+    std::fs::write(docroot.path().join("favicon.ico"), favicon).unwrap();
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let tld = Tld::new("test").unwrap();
+    let cfg = RouterConfig::with_tld(tld);
+    let mut router = SiteRouter::new(cfg);
+    let site = Site::linked("app", docroot.path().to_path_buf(), PhpVersion::new(8, 3)).unwrap();
+    router.insert(site).unwrap();
+    let router = Arc::new(tokio::sync::RwLock::new(router));
+
+    let resolver = Arc::new(StaticResolver {
+        backend: Backend::PhpFpmTcp {
+            addr: "127.0.0.1:1".parse().unwrap(),
+        },
+    });
+
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let _ = ProxyServer::serve::<_, StubCertStore, _, _>(
+            proxy_listener,
+            None,
+            router,
+            resolver,
+            Arc::new(NoLoginTokens),
+            None,
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+
+    let (status, content_type, body) =
+        client_get_response(proxy_addr, "app.test", "/favicon.ico").await;
+    assert_eq!(status, 200);
+    assert_eq!(content_type.as_deref(), Some("image/x-icon"));
+    assert_eq!(body, favicon);
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn directory_index_html_served_when_no_index_php() {
+    let docroot = tempfile::tempdir().unwrap();
+    std::fs::write(docroot.path().join("index.html"), b"<h1>static site</h1>").unwrap();
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let tld = Tld::new("test").unwrap();
+    let cfg = RouterConfig::with_tld(tld);
+    let mut router = SiteRouter::new(cfg);
+    let site = Site::linked("app", docroot.path().to_path_buf(), PhpVersion::new(8, 3)).unwrap();
+    router.insert(site).unwrap();
+    let router = Arc::new(tokio::sync::RwLock::new(router));
+
+    let resolver = Arc::new(StaticResolver {
+        backend: Backend::PhpFpmTcp {
+            addr: "127.0.0.1:1".parse().unwrap(),
+        },
+    });
+
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let _ = ProxyServer::serve::<_, StubCertStore, _, _>(
+            proxy_listener,
+            None,
+            router,
+            resolver,
+            Arc::new(NoLoginTokens),
+            None,
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+
+    let (status, content_type, body) = client_get_response(proxy_addr, "app.test", "/").await;
+    assert_eq!(status, 200);
+    assert_eq!(content_type.as_deref(), Some("text/html; charset=utf-8"));
+    assert_eq!(body, b"<h1>static site</h1>");
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn directory_index_htm_served_as_fallback() {
+    let docroot = tempfile::tempdir().unwrap();
+    std::fs::create_dir(docroot.path().join("blog")).unwrap();
+    std::fs::write(docroot.path().join("blog/index.htm"), b"blog home").unwrap();
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let tld = Tld::new("test").unwrap();
+    let cfg = RouterConfig::with_tld(tld);
+    let mut router = SiteRouter::new(cfg);
+    let site = Site::linked("app", docroot.path().to_path_buf(), PhpVersion::new(8, 3)).unwrap();
+    router.insert(site).unwrap();
+    let router = Arc::new(tokio::sync::RwLock::new(router));
+
+    let resolver = Arc::new(StaticResolver {
+        backend: Backend::PhpFpmTcp {
+            addr: "127.0.0.1:1".parse().unwrap(),
+        },
+    });
+
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let _ = ProxyServer::serve::<_, StubCertStore, _, _>(
+            proxy_listener,
+            None,
+            router,
+            resolver,
+            Arc::new(NoLoginTokens),
+            None,
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+
+    let (status, content_type, body) = client_get_response(proxy_addr, "app.test", "/blog/").await;
+    assert_eq!(status, 200);
+    assert_eq!(content_type.as_deref(), Some("text/html; charset=utf-8"));
+    assert_eq!(body, b"blog home");
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn index_php_present_wins_over_index_html() {
+    let docroot = tempfile::tempdir().unwrap();
+    std::fs::write(docroot.path().join("index.php"), b"<?php ?>").unwrap();
+    std::fs::write(docroot.path().join("index.html"), b"should not be served").unwrap();
+
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let captured_for_fake = captured.clone();
+    let stdout_payload = b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nfrom fpm".to_vec();
+    let fake_task = tokio::spawn(run_fake_fcgi(
+        fcgi_listener,
+        stdout_payload,
+        captured_for_fake,
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let tld = Tld::new("test").unwrap();
+    let cfg = RouterConfig::with_tld(tld);
+    let mut router = SiteRouter::new(cfg);
+    let site = Site::linked("app", docroot.path().to_path_buf(), PhpVersion::new(8, 3)).unwrap();
+    router.insert(site).unwrap();
+    let router = Arc::new(tokio::sync::RwLock::new(router));
+
+    let resolver = Arc::new(StaticResolver {
+        backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+    });
+
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let _ = ProxyServer::serve::<_, StubCertStore, _, _>(
+            proxy_listener,
+            None,
+            router,
+            resolver,
+            Arc::new(NoLoginTokens),
+            None,
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+
+    let body = client_get(proxy_addr, "app.test", "/").await;
+    assert_eq!(body, b"from fpm");
+
+    let params = captured.lock().await.clone();
+    assert_eq!(
+        params.get("SCRIPT_NAME").map(String::as_str),
+        Some("/index.php")
+    );
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+    let _ = fake_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subdirectory_index_php_wins_over_root_index_php() {
+    let docroot = tempfile::tempdir().unwrap();
+    std::fs::write(docroot.path().join("index.php"), b"<?php /* front page */").unwrap();
+    std::fs::create_dir(docroot.path().join("wp-admin")).unwrap();
+    std::fs::write(
+        docroot.path().join("wp-admin/index.php"),
+        b"<?php /* wp-admin */",
+    )
+    .unwrap();
+
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let captured_for_fake = captured.clone();
+    let stdout_payload = b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nfrom fpm".to_vec();
+    let fake_task = tokio::spawn(run_fake_fcgi(
+        fcgi_listener,
+        stdout_payload,
+        captured_for_fake,
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let tld = Tld::new("test").unwrap();
+    let cfg = RouterConfig::with_tld(tld);
+    let mut router = SiteRouter::new(cfg);
+    let site = Site::linked("blog", docroot.path().to_path_buf(), PhpVersion::new(8, 3)).unwrap();
+    router.insert(site).unwrap();
+    let router = Arc::new(tokio::sync::RwLock::new(router));
+
+    let resolver = Arc::new(StaticResolver {
+        backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+    });
+
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let _ = ProxyServer::serve::<_, StubCertStore, _, _>(
+            proxy_listener,
+            None,
+            router,
+            resolver,
+            Arc::new(NoLoginTokens),
+            None,
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+
+    let body = client_get(proxy_addr, "blog.test", "/wp-admin/").await;
+    assert_eq!(body, b"from fpm");
+
+    let params = captured.lock().await.clone();
+    assert_eq!(
+        params.get("SCRIPT_NAME").map(String::as_str),
+        Some("/wp-admin/index.php")
+    );
+    assert_eq!(
+        params.get("SCRIPT_FILENAME").map(String::as_str),
+        Some(expected_cgi_path(&docroot.path().join("wp-admin/index.php")).as_str())
+    );
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+    let _ = fake_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_request_without_trailing_slash_redirects() {
+    let docroot = tempfile::tempdir().unwrap();
+    std::fs::write(docroot.path().join("index.php"), b"<?php /* root */").unwrap();
+    std::fs::create_dir(docroot.path().join("sub")).unwrap();
+    std::fs::write(docroot.path().join("sub/index.php"), b"<?php /* sub */").unwrap();
+    std::fs::create_dir(docroot.path().join("static-only")).unwrap();
+
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let captured_for_fake = captured.clone();
+    let stdout_payload = b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nfrom fpm".to_vec();
+    let fake_task = tokio::spawn(run_fake_fcgi(
+        fcgi_listener,
+        stdout_payload,
+        captured_for_fake,
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let tld = Tld::new("test").unwrap();
+    let cfg = RouterConfig::with_tld(tld);
+    let mut router = SiteRouter::new(cfg);
+    let site = Site::linked(
+        "legacy",
+        docroot.path().to_path_buf(),
+        PhpVersion::new(8, 3),
+    )
+    .unwrap();
+    router.insert(site).unwrap();
+    let router = Arc::new(tokio::sync::RwLock::new(router));
+
+    let resolver = Arc::new(StaticResolver {
+        backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+    });
+
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let _ = ProxyServer::serve::<_, StubCertStore, _, _>(
+            proxy_listener,
+            None,
+            router,
+            resolver,
+            Arc::new(NoLoginTokens),
+            None,
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+
+    let (status, headers) = client_get_headers(proxy_addr, "legacy.test", "/sub").await;
+    assert_eq!(status, 301);
+    assert_eq!(
+        headers
+            .get(hyper::header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/sub/")
+    );
+    assert_eq!(
+        headers
+            .get(hyper::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store"),
+        "a cached 301 would outlive the directory and the site's routing mode"
+    );
+    assert_eq!(
+        client_get_status_and_location(proxy_addr, "legacy.test", "/sub?x=1").await,
+        (301, Some("/sub/?x=1".to_owned())),
+        "the query string must survive the redirect"
+    );
+    assert_eq!(
+        client_get_status_and_location(proxy_addr, "legacy.test", "/static-only").await,
+        (301, Some("/static-only/".to_owned())),
+        "the 301 depends on the directory existing, not on it holding an index.php"
+    );
+
+    let body = client_get(proxy_addr, "legacy.test", "/sub/").await;
+    assert_eq!(body, b"from fpm");
+    let params = captured.lock().await.clone();
+    assert_eq!(
+        params.get("SCRIPT_NAME").map(String::as_str),
+        Some("/sub/index.php"),
+        "the redirect target must itself resolve, or the loop just moves"
+    );
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+    let _ = fake_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn front_controller_mode_does_not_redirect_directories() {
+    let docroot = tempfile::tempdir().unwrap();
+    std::fs::write(docroot.path().join("index.php"), b"<?php /* root */").unwrap();
+    std::fs::create_dir(docroot.path().join("sub")).unwrap();
+    std::fs::write(docroot.path().join("sub/index.php"), b"<?php /* sub */").unwrap();
+
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let captured_for_fake = captured.clone();
+    let stdout_payload = b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nfrom fpm".to_vec();
+    let fake_task = tokio::spawn(run_fake_fcgi(
+        fcgi_listener,
+        stdout_payload,
+        captured_for_fake,
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let tld = Tld::new("test").unwrap();
+    let cfg = RouterConfig::with_tld(tld);
+    let mut router = SiteRouter::new(cfg);
+    let site = Site::linked("app", docroot.path().to_path_buf(), PhpVersion::new(8, 3)).unwrap();
+    router.insert(site).unwrap();
+    let router = Arc::new(tokio::sync::RwLock::new(router));
+
+    let resolver = Arc::new(NonWordPressResolver {
+        backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+    });
+
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let _ = ProxyServer::serve::<_, StubCertStore, _, _>(
+            proxy_listener,
+            None,
+            router,
+            resolver,
+            Arc::new(NoLoginTokens),
+            None,
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+
+    let (status, _, body) = client_get_response(proxy_addr, "app.test", "/sub").await;
+    assert_eq!(status, 200, "a framework route must not be redirected");
+    assert_eq!(body, b"from fpm");
+
+    let params = captured.lock().await.clone();
+    assert_eq!(
+        params.get("SCRIPT_NAME").map(String::as_str),
+        Some("/index.php")
+    );
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+    let _ = fake_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_to_directory_is_not_redirected() {
+    let docroot = tempfile::tempdir().unwrap();
+    std::fs::write(docroot.path().join("index.php"), b"<?php /* root */").unwrap();
+    std::fs::create_dir(docroot.path().join("sub")).unwrap();
+    std::fs::write(docroot.path().join("sub/index.php"), b"<?php /* sub */").unwrap();
+
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let captured_for_fake = captured.clone();
+    let stdout_payload = b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nfrom fpm".to_vec();
+    let fake_task = tokio::spawn(run_fake_fcgi(
+        fcgi_listener,
+        stdout_payload,
+        captured_for_fake,
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let tld = Tld::new("test").unwrap();
+    let cfg = RouterConfig::with_tld(tld);
+    let mut router = SiteRouter::new(cfg);
+    let site = Site::linked(
+        "legacy",
+        docroot.path().to_path_buf(),
+        PhpVersion::new(8, 3),
+    )
+    .unwrap();
+    router.insert(site).unwrap();
+    let router = Arc::new(tokio::sync::RwLock::new(router));
+
+    let resolver = Arc::new(StaticResolver {
+        backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+    });
+
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let _ = ProxyServer::serve::<_, StubCertStore, _, _>(
+            proxy_listener,
+            None,
+            router,
+            resolver,
+            Arc::new(NoLoginTokens),
+            None,
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+
+    let (status, body) = client_post(proxy_addr, "legacy.test", "/sub").await;
+    assert_eq!(status, 200, "a POST must never be answered with the 301");
+    assert_eq!(body, b"from fpm");
+
+    let params = captured.lock().await.clone();
+    assert_eq!(
+        params.get("REQUEST_METHOD").map(String::as_str),
+        Some("POST")
+    );
+    assert_eq!(
+        params.get("SCRIPT_NAME").map(String::as_str),
+        Some("/index.php"),
+        "the directory outcome must degrade to the root front controller for POST"
+    );
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+    let _ = fake_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_redirect_preserves_login_token_unconsumed() {
+    let docroot = tempfile::tempdir().unwrap();
+    std::fs::write(docroot.path().join("index.php"), b"<?php /* root */").unwrap();
+    std::fs::create_dir(docroot.path().join("wp-admin")).unwrap();
+    std::fs::write(docroot.path().join("wp-admin/index.php"), b"<?php").unwrap();
+
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let captured_for_fake = captured.clone();
+    let stdout_payload = b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nadmin".to_vec();
+    let fake_task = tokio::spawn(run_fake_fcgi(
+        fcgi_listener,
+        stdout_payload,
+        captured_for_fake,
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let tld = Tld::new("test").unwrap();
+    let cfg = RouterConfig::with_tld(tld);
+    let mut router = SiteRouter::new(cfg);
+    let site = Site::linked("blog", docroot.path().to_path_buf(), PhpVersion::new(8, 3)).unwrap();
+    router.insert(site).unwrap();
+    let router = Arc::new(tokio::sync::RwLock::new(router));
+
+    let resolver = Arc::new(StaticResolver {
+        backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+    });
+    let login_tokens = Arc::new(OneShotLoginToken {
+        site: "blog",
+        token: "sekrit",
+        target_user: "editor",
+        consumed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let login_tokens_for_assert = login_tokens.clone();
+    let prepend_path = PathBuf::from("/opt/kaarrot/wordpress-autologin-prepend.php");
+
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let _ = ProxyServer::serve::<_, StubCertStore, _, _>(
+            proxy_listener,
+            None,
+            router,
+            resolver,
+            login_tokens,
+            Some(prepend_path),
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+
+    let (status, location) = client_get_status_and_location(
+        proxy_addr,
+        "blog.test",
+        "/wp-admin?kaarrot_login_token=sekrit",
+    )
+    .await;
+    assert_eq!(status, 301);
+    assert_eq!(
+        location.as_deref(),
+        Some("/wp-admin/?kaarrot_login_token=sekrit"),
+        "the token must still be in the redirect Location, untouched"
+    );
+    assert!(
+        !login_tokens_for_assert
+            .consumed
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "the trailing-slash 301 must never consume the token"
+    );
+
+    let body = client_get(
+        proxy_addr,
+        "blog.test",
+        "/wp-admin/?kaarrot_login_token=sekrit",
+    )
+    .await;
+    assert_eq!(body, b"admin");
+    assert!(
+        login_tokens_for_assert
+            .consumed
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "the followed redirect is where the token gets spent"
+    );
+
+    let params = captured.lock().await.clone();
+    assert_eq!(
+        params.get("PHP_VALUE").map(String::as_str),
+        Some("auto_prepend_file=/opt/kaarrot/wordpress-autologin-prepend.php"),
+        "autologin must actually engage on the slashed request"
+    );
+    assert_eq!(
+        params.get("REQUEST_URI").map(String::as_str),
+        Some("/wp-admin/"),
+        "the consumed token must be stripped before reaching PHP"
+    );
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+    let _ = fake_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_script_execution_gated_to_wordpress_sites() {
+    let docroot = tempfile::tempdir().unwrap();
+    std::fs::write(docroot.path().join("index.php"), b"<?php /* front page */").unwrap();
+    std::fs::write(docroot.path().join("phpinfo.php"), b"<?php phpinfo();").unwrap();
+
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let captured_for_fake = captured.clone();
+    let stdout_payload = b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nfrom fpm".to_vec();
+    let fake_task = tokio::spawn(run_fake_fcgi(
+        fcgi_listener,
+        stdout_payload,
+        captured_for_fake,
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let tld = Tld::new("test").unwrap();
+    let cfg = RouterConfig::with_tld(tld);
+    let mut router = SiteRouter::new(cfg);
+    let site = Site::linked("shop", docroot.path().to_path_buf(), PhpVersion::new(8, 3)).unwrap();
+    router.insert(site).unwrap();
+    let router = Arc::new(tokio::sync::RwLock::new(router));
+
+    let resolver = Arc::new(NonWordPressResolver {
+        backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+    });
+
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let _ = ProxyServer::serve::<_, StubCertStore, _, _>(
+            proxy_listener,
+            None,
+            router,
+            resolver,
+            Arc::new(NoLoginTokens),
+            None,
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+
+    let body = client_get(proxy_addr, "shop.test", "/phpinfo.php").await;
+    assert_eq!(body, b"from fpm");
+
+    let params = captured.lock().await.clone();
+    assert_eq!(
+        params.get("SCRIPT_NAME").map(String::as_str),
+        Some("/index.php")
+    );
+    assert_eq!(
+        params.get("SCRIPT_FILENAME").map(String::as_str),
+        Some(expected_cgi_path(&docroot.path().join("index.php")).as_str())
+    );
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+    let _ = fake_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_with_no_index_at_all_falls_through_to_fcgi() {
+    let docroot = tempfile::tempdir().unwrap();
+    std::fs::create_dir(docroot.path().join("empty")).unwrap();
+
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let captured_for_fake = captured.clone();
+    let stdout_payload = b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nfrom fpm".to_vec();
+    let fake_task = tokio::spawn(run_fake_fcgi(
+        fcgi_listener,
+        stdout_payload,
+        captured_for_fake,
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let tld = Tld::new("test").unwrap();
+    let cfg = RouterConfig::with_tld(tld);
+    let mut router = SiteRouter::new(cfg);
+    let site = Site::linked("app", docroot.path().to_path_buf(), PhpVersion::new(8, 3)).unwrap();
+    router.insert(site).unwrap();
+    let router = Arc::new(tokio::sync::RwLock::new(router));
+
+    let resolver = Arc::new(StaticResolver {
+        backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+    });
+
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let _ = ProxyServer::serve::<_, StubCertStore, _, _>(
+            proxy_listener,
+            None,
+            router,
+            resolver,
+            Arc::new(NoLoginTokens),
+            None,
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+
+    let body = client_get(proxy_addr, "app.test", "/empty/").await;
+    assert_eq!(body, b"from fpm");
+    assert_eq!(
+        captured.lock().await.get("SCRIPT_NAME").map(String::as_str),
+        Some("/index.php")
+    );
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+    let _ = fake_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nonexistent_directory_falls_through_to_fcgi() {
+    let docroot = tempfile::tempdir().unwrap();
+
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let captured_for_fake = captured.clone();
+    let stdout_payload = b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nfrom fpm".to_vec();
+    let fake_task = tokio::spawn(run_fake_fcgi(
+        fcgi_listener,
+        stdout_payload,
+        captured_for_fake,
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let tld = Tld::new("test").unwrap();
+    let cfg = RouterConfig::with_tld(tld);
+    let mut router = SiteRouter::new(cfg);
+    let site = Site::linked("app", docroot.path().to_path_buf(), PhpVersion::new(8, 3)).unwrap();
+    router.insert(site).unwrap();
+    let router = Arc::new(tokio::sync::RwLock::new(router));
+
+    let resolver = Arc::new(StaticResolver {
+        backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+    });
+
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let _ = ProxyServer::serve::<_, StubCertStore, _, _>(
+            proxy_listener,
+            None,
+            router,
+            resolver,
+            Arc::new(NoLoginTokens),
+            None,
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+
+    let body = client_get(proxy_addr, "app.test", "/blog/some-post/").await;
+    assert_eq!(body, b"from fpm");
+    assert_eq!(
+        captured.lock().await.get("SCRIPT_NAME").map(String::as_str),
+        Some("/index.php")
+    );
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+    let _ = fake_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn head_request_to_directory_index_returns_empty_body() {
+    let docroot = tempfile::tempdir().unwrap();
+    std::fs::write(docroot.path().join("index.html"), b"<h1>hello</h1>").unwrap();
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let tld = Tld::new("test").unwrap();
+    let cfg = RouterConfig::with_tld(tld);
+    let mut router = SiteRouter::new(cfg);
+    let site = Site::linked("app", docroot.path().to_path_buf(), PhpVersion::new(8, 3)).unwrap();
+    router.insert(site).unwrap();
+    let router = Arc::new(tokio::sync::RwLock::new(router));
+
+    let resolver = Arc::new(StaticResolver {
+        backend: Backend::PhpFpmTcp {
+            addr: "127.0.0.1:1".parse().unwrap(),
+        },
+    });
+
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let _ = ProxyServer::serve::<_, StubCertStore, _, _>(
+            proxy_listener,
+            None,
+            router,
+            resolver,
+            Arc::new(NoLoginTokens),
+            None,
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+
+    let stream = TcpStream::connect(proxy_addr).await.unwrap();
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(io)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method("HEAD")
+        .uri("/")
+        .header("Host", "app.test")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()
+            .get(hyper::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some("14")
+    );
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(body.is_empty());
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn symlink_within_document_root_outside_served_root_is_served() {
+    let docroot = tempfile::tempdir().unwrap();
+    let storage_dir = docroot.path().join("storage/app/public");
+    std::fs::create_dir_all(&storage_dir).unwrap();
+    std::fs::write(storage_dir.join("logo.png"), b"logo-bytes").unwrap();
+
+    let public_dir = docroot.path().join("public");
+    std::fs::create_dir_all(&public_dir).unwrap();
+    std::os::unix::fs::symlink("../storage/app/public", public_dir.join("storage")).unwrap();
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let tld = Tld::new("test").unwrap();
+    let cfg = RouterConfig::with_tld(tld);
+    let mut router = SiteRouter::new(cfg);
+    let mut site =
+        Site::linked("app", docroot.path().to_path_buf(), PhpVersion::new(8, 3)).unwrap();
+    site.set_web_subpath("public");
+    router.insert(site).unwrap();
+    let router = Arc::new(tokio::sync::RwLock::new(router));
+
+    let resolver = Arc::new(StaticResolver {
+        backend: Backend::PhpFpmTcp {
+            addr: "127.0.0.1:1".parse().unwrap(),
+        },
+    });
+
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let _ = ProxyServer::serve::<_, StubCertStore, _, _>(
+            proxy_listener,
+            None,
+            router,
+            resolver,
+            Arc::new(NoLoginTokens),
+            None,
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+
+    let (status, _content_type, body) =
+        client_get_response(proxy_addr, "app.test", "/storage/logo.png").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"logo-bytes");
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn symlink_escaping_document_root_returns_403() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.txt"), b"leaked-secret").unwrap();
+
+    let docroot = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("secret.txt"),
+        docroot.path().join("evil.txt"),
+    )
+    .unwrap();
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let tld = Tld::new("test").unwrap();
+    let cfg = RouterConfig::with_tld(tld);
+    let mut router = SiteRouter::new(cfg);
+    let site = Site::linked("app", docroot.path().to_path_buf(), PhpVersion::new(8, 3)).unwrap();
+    router.insert(site).unwrap();
+    let router = Arc::new(tokio::sync::RwLock::new(router));
+
+    let resolver = Arc::new(StaticResolver {
+        backend: Backend::PhpFpmTcp {
+            addr: "127.0.0.1:1".parse().unwrap(),
+        },
+    });
+
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let _ = ProxyServer::serve::<_, StubCertStore, _, _>(
+            proxy_listener,
+            None,
+            router,
+            resolver,
+            Arc::new(NoLoginTokens),
+            None,
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+
+    let (status, _content_type, body) =
+        client_get_response(proxy_addr, "app.test", "/evil.txt").await;
+    assert_eq!(status, 403);
+    assert!(!body
+        .windows(b"leaked-secret".len())
+        .any(|w| w == b"leaked-secret"));
+    let body_str = String::from_utf8_lossy(&body);
+    assert!(body_str.contains("/evil.txt"));
+    assert!(!body_str.contains(&docroot.path().to_string_lossy().into_owned()));
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn symlink_escaping_document_root_is_served_when_protection_off() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("style.css"), b"shared-theme-css").unwrap();
+
+    let docroot = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("style.css"),
+        docroot.path().join("style.css"),
+    )
+    .unwrap();
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let tld = Tld::new("test").unwrap();
+    let cfg = RouterConfig::with_tld(tld);
+    let mut router = SiteRouter::new(cfg);
+    let site = Site::linked("app", docroot.path().to_path_buf(), PhpVersion::new(8, 3)).unwrap();
+    router.insert(site).unwrap();
+    let router = Arc::new(tokio::sync::RwLock::new(router));
+
+    let resolver = Arc::new(StaticResolver {
+        backend: Backend::PhpFpmTcp {
+            addr: "127.0.0.1:1".parse().unwrap(),
+        },
+    });
+
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let _ = ProxyServer::serve::<_, StubCertStore, _, _>(
+            proxy_listener,
+            None,
+            router,
+            resolver,
+            Arc::new(NoLoginTokens),
+            None,
+            Arc::new(AtomicBool::new(false)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+
+    let (status, _content_type, body) =
+        client_get_response(proxy_addr, "app.test", "/style.css").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"shared-theme-css");
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn symlinked_index_html_escaping_root_is_not_served() {
+    let secret_dir = tempfile::tempdir().unwrap();
+    let secret_path = secret_dir.path().join("secret.php");
+    std::fs::write(&secret_path, b"<?php secret_credentials(); ?>").unwrap();
+
+    let docroot = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(&secret_path, docroot.path().join("index.html")).unwrap();
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let tld = Tld::new("test").unwrap();
+    let cfg = RouterConfig::with_tld(tld);
+    let mut router = SiteRouter::new(cfg);
+    let site = Site::linked("app", docroot.path().to_path_buf(), PhpVersion::new(8, 3)).unwrap();
+    router.insert(site).unwrap();
+    let router = Arc::new(tokio::sync::RwLock::new(router));
+
+    let resolver = Arc::new(StaticResolver {
+        backend: Backend::PhpFpmTcp {
+            addr: "127.0.0.1:1".parse().unwrap(),
+        },
+    });
+
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let _ = ProxyServer::serve::<_, StubCertStore, _, _>(
+            proxy_listener,
+            None,
+            router,
+            resolver,
+            Arc::new(NoLoginTokens),
+            None,
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+
+    let (status, _content_type, body) = client_get_response(proxy_addr, "app.test", "/").await;
+    assert_eq!(status, 403);
+    assert!(!body
+        .windows(b"secret_credentials".len())
+        .any(|w| w == b"secret_credentials"));
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+}
+
+fn spawn_route_proxy<R: BackendResolver>(
+    proxy_listener: TcpListener,
+    router: SiteRouter,
+    resolver: Arc<R>,
+) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+    let router = Arc::new(tokio::sync::RwLock::new(router));
+    let (tx_shutdown, rx_shutdown) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let _ = ProxyServer::serve::<_, StubCertStore, _, _>(
+            proxy_listener,
+            None,
+            router,
+            resolver,
+            Arc::new(NoLoginTokens),
+            None,
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            false,
+            async move {
+                let _ = rx_shutdown.await;
+            },
+        )
+        .await;
+    });
+    (tx_shutdown, task)
+}
+
+fn router_with_route_rules(
+    docroot: &std::path::Path,
+    rules: Vec<kaarrot_core::domain::RouteRule>,
+) -> SiteRouter {
+    let cfg = RouterConfig::with_tld(Tld::new("test").unwrap());
+    let mut router = SiteRouter::new(cfg);
+    let site = Site::linked("portal", docroot.to_path_buf(), PhpVersion::new(8, 3)).unwrap();
+    router.insert(site).unwrap();
+    router.set_route_rules("portal", rules);
+    router
+}
+
+fn rule(prefix: &str, target: &str) -> kaarrot_core::domain::RouteRule {
+    kaarrot_core::domain::RouteRule::new(prefix, target).unwrap()
+}
+
+fn unreachable_backend() -> Backend {
+    Backend::PhpFpmTcp {
+        addr: "127.0.0.1:1".parse().unwrap(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_under_rule_prefix_reaches_nested_front_controller() {
+    let docroot = tempfile::tempdir().unwrap();
+    std::fs::write(docroot.path().join("index.php"), b"<?php /* portal */").unwrap();
+    std::fs::create_dir(docroot.path().join("api")).unwrap();
+    std::fs::write(docroot.path().join("api/index.php"), b"<?php /* yii */").unwrap();
+
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let fake_task = tokio::spawn(run_fake_fcgi(
+        fcgi_listener,
+        b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nfrom api".to_vec(),
+        captured.clone(),
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let router = router_with_route_rules(docroot.path(), vec![rule("/api", "api/index.php")]);
+    let (tx_shutdown, proxy_task) = spawn_route_proxy(
+        proxy_listener,
+        router,
+        Arc::new(StaticResolver {
+            backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+        }),
+    );
+
+    let (status, body) = client_post(proxy_addr, "portal.test", "/api/user/login").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"from api");
+
+    let params = captured.lock().await.clone();
+    assert_eq!(
+        params.get("SCRIPT_NAME").map(String::as_str),
+        Some("/api/index.php"),
+        "the nested front controller must be the executed script"
+    );
+    assert!(params
+        .get("SCRIPT_FILENAME")
+        .unwrap()
+        .ends_with("api/index.php"));
+    assert_eq!(
+        params.get("REQUEST_URI").map(String::as_str),
+        Some("/api/user/login"),
+        "Yii2 and CodeIgniter route from REQUEST_URI minus SCRIPT_NAME"
+    );
+    assert_eq!(
+        params.get("PATH_INFO").map(String::as_str),
+        Some("/api/user/login")
+    );
+    assert_eq!(
+        params.get("REQUEST_METHOD").map(String::as_str),
+        Some("POST")
+    );
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+    let _ = fake_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn real_file_under_rule_prefix_wins() {
+    let docroot = tempfile::tempdir().unwrap();
+    std::fs::write(docroot.path().join("index.php"), b"<?php /* portal */").unwrap();
+    std::fs::create_dir(docroot.path().join("api")).unwrap();
+    std::fs::write(docroot.path().join("api/index.php"), b"<?php /* yii */").unwrap();
+    std::fs::write(docroot.path().join("api/openapi.json"), b"{\"openapi\":1}").unwrap();
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let router = router_with_route_rules(docroot.path(), vec![rule("/api", "api/index.php")]);
+    let (tx_shutdown, proxy_task) = spawn_route_proxy(
+        proxy_listener,
+        router,
+        Arc::new(StaticResolver {
+            backend: unreachable_backend(),
+        }),
+    );
+
+    let (status, content_type, body) =
+        client_get_response(proxy_addr, "portal.test", "/api/openapi.json").await;
+    assert_eq!(status, 200);
+    assert_eq!(content_type.as_deref(), Some("application/json"));
+    assert_eq!(body, b"{\"openapi\":1}");
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_to_real_static_file_under_rule_prefix_goes_to_target() {
+    let docroot = tempfile::tempdir().unwrap();
+    std::fs::write(docroot.path().join("index.php"), b"<?php /* portal */").unwrap();
+    std::fs::create_dir(docroot.path().join("api")).unwrap();
+    std::fs::write(docroot.path().join("api/index.php"), b"<?php /* yii */").unwrap();
+    std::fs::write(docroot.path().join("api/openapi.json"), b"{}").unwrap();
+
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let fake_task = tokio::spawn(run_fake_fcgi(
+        fcgi_listener,
+        b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nfrom api".to_vec(),
+        captured.clone(),
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let router = router_with_route_rules(docroot.path(), vec![rule("/api", "api/index.php")]);
+    let (tx_shutdown, proxy_task) = spawn_route_proxy(
+        proxy_listener,
+        router,
+        Arc::new(StaticResolver {
+            backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+        }),
+    );
+
+    let (status, _) = client_post(proxy_addr, "portal.test", "/api/openapi.json").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        captured.lock().await.get("SCRIPT_NAME").map(String::as_str),
+        Some("/api/index.php")
+    );
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+    let _ = fake_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rule_applies_in_front_controller_mode() {
+    let docroot = tempfile::tempdir().unwrap();
+    std::fs::write(docroot.path().join("index.php"), b"<?php /* portal */").unwrap();
+    std::fs::create_dir(docroot.path().join("api")).unwrap();
+    std::fs::write(docroot.path().join("api/index.php"), b"<?php /* yii */").unwrap();
+
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let fake_task = tokio::spawn(run_fake_fcgi(
+        fcgi_listener,
+        b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nfrom api".to_vec(),
+        captured.clone(),
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let router = router_with_route_rules(docroot.path(), vec![rule("/api", "api/index.php")]);
+    let (tx_shutdown, proxy_task) = spawn_route_proxy(
+        proxy_listener,
+        router,
+        Arc::new(NonWordPressResolver {
+            backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+        }),
+    );
+
+    let body = client_get(proxy_addr, "portal.test", "/api/user").await;
+    assert_eq!(body, b"from api");
+    assert_eq!(
+        captured.lock().await.get("SCRIPT_NAME").map(String::as_str),
+        Some("/api/index.php"),
+        "the gate blocks URL-chosen scripts, not the operator-configured target"
+    );
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+    let _ = fake_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn directory_301_wins_over_rule_in_direct_mode() {
+    let docroot = tempfile::tempdir().unwrap();
+    std::fs::write(docroot.path().join("index.php"), b"<?php /* portal */").unwrap();
+    std::fs::create_dir(docroot.path().join("api")).unwrap();
+    std::fs::write(docroot.path().join("api/index.php"), b"<?php /* yii */").unwrap();
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let router = router_with_route_rules(docroot.path(), vec![rule("/api", "api/index.php")]);
+    let (tx_shutdown, proxy_task) = spawn_route_proxy(
+        proxy_listener,
+        router,
+        Arc::new(StaticResolver {
+            backend: unreachable_backend(),
+        }),
+    );
+
+    assert_eq!(
+        client_get_status_and_location(proxy_addr, "portal.test", "/api").await,
+        (301, Some("/api/".to_owned()))
+    );
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_to_rule_prefixed_directory_reaches_target() {
+    let docroot = tempfile::tempdir().unwrap();
+    std::fs::write(docroot.path().join("index.php"), b"<?php /* portal */").unwrap();
+    std::fs::create_dir(docroot.path().join("api")).unwrap();
+    std::fs::write(docroot.path().join("api/index.php"), b"<?php /* yii */").unwrap();
+
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let fake_task = tokio::spawn(run_fake_fcgi(
+        fcgi_listener,
+        b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nfrom api".to_vec(),
+        captured.clone(),
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let router = router_with_route_rules(docroot.path(), vec![rule("/api", "api/index.php")]);
+    let (tx_shutdown, proxy_task) = spawn_route_proxy(
+        proxy_listener,
+        router,
+        Arc::new(StaticResolver {
+            backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+        }),
+    );
+
+    let (status, _) = client_post(proxy_addr, "portal.test", "/api").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        captured.lock().await.get("SCRIPT_NAME").map(String::as_str),
+        Some("/api/index.php")
+    );
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+    let _ = fake_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn spa_rule_serves_index_html_for_deep_links_and_missing_assets() {
+    let docroot = tempfile::tempdir().unwrap();
+    std::fs::write(docroot.path().join("index.html"), b"<!doctype html>spa").unwrap();
+    std::fs::create_dir(docroot.path().join("assets")).unwrap();
+    std::fs::write(docroot.path().join("assets/app.js"), b"console.log(1)").unwrap();
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let router = router_with_route_rules(docroot.path(), vec![rule("/", "index.html")]);
+    let (tx_shutdown, proxy_task) = spawn_route_proxy(
+        proxy_listener,
+        router,
+        Arc::new(StaticResolver {
+            backend: unreachable_backend(),
+        }),
+    );
+
+    let (status, content_type, body) =
+        client_get_response(proxy_addr, "portal.test", "/dashboard/settings").await;
+    assert_eq!(status, 200);
+    assert_eq!(content_type.as_deref(), Some("text/html; charset=utf-8"));
+    assert_eq!(body, b"<!doctype html>spa");
+
+    let (status, _, body) = client_get_response(proxy_addr, "portal.test", "/assets/app.js").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"console.log(1)", "a real asset still wins");
+
+    let (status, _, body) =
+        client_get_response(proxy_addr, "portal.test", "/assets/missing.js").await;
+    assert_eq!(
+        status, 200,
+        "accepted trade-off: a missing asset yields index.html, not a 404"
+    );
+    assert_eq!(body, b"<!doctype html>spa");
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn automatic_spa_fallback_without_rule() {
+    let docroot = tempfile::tempdir().unwrap();
+    std::fs::write(docroot.path().join("index.html"), b"<!doctype html>auto").unwrap();
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let router = router_with_route_rules(docroot.path(), vec![]);
+    let (tx_shutdown, proxy_task) = spawn_route_proxy(
+        proxy_listener,
+        router,
+        Arc::new(StaticResolver {
+            backend: unreachable_backend(),
+        }),
+    );
+
+    let (status, content_type, body) =
+        client_get_response(proxy_addr, "portal.test", "/dashboard/settings").await;
+    assert_eq!(status, 200);
+    assert_eq!(content_type.as_deref(), Some("text/html; charset=utf-8"));
+    assert_eq!(body, b"<!doctype html>auto");
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_spa_fallback_yields_to_index_php() {
+    let docroot = tempfile::tempdir().unwrap();
+    std::fs::write(docroot.path().join("index.php"), b"<?php /* app */").unwrap();
+    std::fs::write(docroot.path().join("index.html"), b"<!doctype html>auto").unwrap();
+
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let fake_task = tokio::spawn(run_fake_fcgi(
+        fcgi_listener,
+        b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nfrom fpm".to_vec(),
+        captured.clone(),
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let router = router_with_route_rules(docroot.path(), vec![]);
+    let (tx_shutdown, proxy_task) = spawn_route_proxy(
+        proxy_listener,
+        router,
+        Arc::new(StaticResolver {
+            backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+        }),
+    );
+
+    let body = client_get(proxy_addr, "portal.test", "/dashboard/settings").await;
+    assert_eq!(body, b"from fpm");
+    assert_eq!(
+        captured.lock().await.get("SCRIPT_NAME").map(String::as_str),
+        Some("/index.php")
+    );
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+    let _ = fake_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn post_to_static_rule_target_is_405() {
+    let docroot = tempfile::tempdir().unwrap();
+    std::fs::write(docroot.path().join("index.html"), b"<!doctype html>spa").unwrap();
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let router = router_with_route_rules(docroot.path(), vec![rule("/", "index.html")]);
+    let (tx_shutdown, proxy_task) = spawn_route_proxy(
+        proxy_listener,
+        router,
+        Arc::new(StaticResolver {
+            backend: unreachable_backend(),
+        }),
+    );
+
+    let (status, _) = client_post(proxy_addr, "portal.test", "/dashboard").await;
+    assert_eq!(status, 405);
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn escaping_php_rule_target_falls_back_to_root_index_php() {
+    let docroot = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(docroot.path().join("index.php"), b"<?php /* portal */").unwrap();
+    std::fs::write(outside.path().join("evil.php"), b"<?php /* elsewhere */").unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("evil.php"),
+        docroot.path().join("api.php"),
+    )
+    .unwrap();
+
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let fake_task = tokio::spawn(run_fake_fcgi(
+        fcgi_listener,
+        b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nfrom root".to_vec(),
+        captured.clone(),
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let router = router_with_route_rules(docroot.path(), vec![rule("/api", "api.php")]);
+    let (tx_shutdown, proxy_task) = spawn_route_proxy(
+        proxy_listener,
+        router,
+        Arc::new(StaticResolver {
+            backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+        }),
+    );
+
+    let (status, _) = client_post(proxy_addr, "portal.test", "/api/thing").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        captured.lock().await.get("SCRIPT_NAME").map(String::as_str),
+        Some("/index.php"),
+        "the escaping target must never be executed"
+    );
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+    let _ = fake_task.await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn escaping_static_rule_target_is_403() {
+    let docroot = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.html"), b"leaked").unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("secret.html"),
+        docroot.path().join("index.html"),
+    )
+    .unwrap();
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let router = router_with_route_rules(docroot.path(), vec![rule("/app", "index.html")]);
+    let (tx_shutdown, proxy_task) = spawn_route_proxy(
+        proxy_listener,
+        router,
+        Arc::new(StaticResolver {
+            backend: unreachable_backend(),
+        }),
+    );
+
+    let (status, _, body) = client_get_response(proxy_addr, "portal.test", "/app/x").await;
+    assert_eq!(status, 403);
+    assert!(!body.windows(6).any(|w| w == b"leaked"));
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task).await;
+}
+
+async fn client_get(addr: SocketAddr, host: &str, path: &str) -> Vec<u8> {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(io)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("Host", host)
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    body.to_vec()
+}
+
+fn expected_cgi_path(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        s.replace('\\', "/")
+    } else {
+        s
+    }
+}
+
+async fn client_get_status_and_location(
+    addr: SocketAddr,
+    host: &str,
+    path: &str,
+) -> (u16, Option<String>) {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(io)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("Host", host)
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let location = resp
+        .headers()
+        .get(hyper::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    (status, location)
+}
+
+async fn client_get_response(
+    addr: SocketAddr,
+    host: &str,
+    path: &str,
+) -> (u16, Option<String>, Vec<u8>) {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(io)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("Host", host)
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let content_type = resp
+        .headers()
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    (status, content_type, body)
+}
+
+async fn client_get_status(addr: SocketAddr, host: &str, path: &str) -> u16 {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(io)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("Host", host)
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    resp.status().as_u16()
+}
+
+async fn client_get_headers(addr: SocketAddr, host: &str, path: &str) -> (u16, hyper::HeaderMap) {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(io)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("Host", host)
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    (resp.status().as_u16(), resp.headers().clone())
+}
+
+async fn client_post(addr: SocketAddr, host: &str, path: &str) -> (u16, Vec<u8>) {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(io)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("Host", host)
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    (status, body)
+}
+
+async fn client_request_streaming(
+    addr: SocketAddr,
+    host: &str,
+    method: &str,
+    path: &str,
+) -> hyper::Response<hyper::body::Incoming> {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(io)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("Host", host)
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    sender.send_request(req).await.unwrap()
+}
+
+async fn next_data_frame(body: &mut hyper::body::Incoming) -> Option<Vec<u8>> {
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame.unwrap().into_data() {
+            return Some(data.to_vec());
+        }
+    }
+    None
+}
+
+const RECORD_END_REQUEST: u8 = 3;
+const RECORD_PARAMS: u8 = 4;
+const RECORD_STDIN: u8 = 5;
+const RECORD_STDOUT: u8 = 6;
+const RECORD_STDERR: u8 = 7;
+
+const END_REQUEST_BODY: [u8; 8] = [0; 8];
+
+const NO_EOF_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
+const HARNESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Default)]
+struct StagedOptions {
+    respond_before_stdin: bool,
+    never_read_stdin: bool,
+    first_record: Option<oneshot::Sender<()>>,
+}
+
+async fn run_fake_fcgi_staged(
+    listener: TcpListener,
+    records: Vec<(u8, Vec<u8>)>,
+    mut gate: tokio::sync::mpsc::Receiver<()>,
+    options: StagedOptions,
+) {
+    let StagedOptions {
+        respond_before_stdin,
+        never_read_stdin,
+        first_record,
+    } = options;
+    let (mut conn, _) = listener.accept().await.unwrap();
+    let stop_at = if respond_before_stdin {
+        RECORD_PARAMS
+    } else {
+        RECORD_STDIN
+    };
+    read_records_until_empty(&mut conn, stop_at).await;
+
+    let mut records = records.into_iter();
+    if let Some((record_type, payload)) = records.next() {
+        write_record(&mut conn, record_type, &payload).await;
+    }
+    if let Some(signal) = first_record {
+        let _ = signal.send(());
+    }
+    for (record_type, payload) in records {
+        if respond_before_stdin {
+            if gate.recv().await.is_none() {
+                return;
+            }
+            if !never_read_stdin {
+                read_records_until_empty(&mut conn, RECORD_STDIN).await;
+            }
+        } else if !wait_for_permit_or_close(&mut conn, &mut gate).await {
+            return;
+        }
+        write_record(&mut conn, record_type, &payload).await;
+    }
+    if never_read_stdin {
+        while gate.recv().await.is_some() {}
+        return;
+    }
+    read_to_eof(&mut conn).await;
+}
+
+async fn read_records_until_empty(conn: &mut TcpStream, stop_type: u8) {
+    loop {
+        let mut header = [0u8; 8];
+        if conn.read_exact(&mut header).await.is_err() {
+            return;
+        }
+        let record_type = header[1];
+        let content_len = u16::from_be_bytes([header[4], header[5]]) as usize;
+        let padding = header[6] as usize;
+        if content_len > 0 {
+            let mut content = vec![0u8; content_len];
+            if conn.read_exact(&mut content).await.is_err() {
+                return;
+            }
+        }
+        if padding > 0 {
+            let mut pad = vec![0u8; padding];
+            if conn.read_exact(&mut pad).await.is_err() {
+                return;
+            }
+        }
+        if record_type == stop_type && content_len == 0 {
+            return;
+        }
+    }
+}
+
+async fn wait_for_permit_or_close(
+    conn: &mut TcpStream,
+    gate: &mut tokio::sync::mpsc::Receiver<()>,
+) -> bool {
+    let mut sink = [0u8; 1024];
+    loop {
+        tokio::select! {
+            permit = gate.recv() => return permit.is_some(),
+            read = conn.read(&mut sink) => match read {
+                Ok(0) | Err(_) => return false,
+                Ok(_) => {}
+            },
+        }
+    }
+}
+
+async fn read_to_eof(conn: &mut TcpStream) {
+    let mut sink = [0u8; 8192];
+    loop {
+        match conn.read(&mut sink).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
+}
+
+fn streaming_router() -> (SiteRouter, tempfile::TempDir) {
+    let docroot = tempfile::tempdir().unwrap();
+    let cfg = RouterConfig::with_tld(Tld::new("test").unwrap());
+    let mut router = SiteRouter::new(cfg);
+    let site = Site::linked("app", docroot.path().to_path_buf(), PhpVersion::new(8, 3)).unwrap();
+    router.insert(site).unwrap();
+    (router, docroot)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fcgi_response_streams_before_end_request() {
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let (gate_tx, gate_rx) = tokio::sync::mpsc::channel::<()>(8);
+    let records = vec![
+        (RECORD_STDERR, b"PHP Notice: boot".to_vec()),
+        (
+            RECORD_STDOUT,
+            b"Content-Type: text/event-stream\r\nX-Accel-Buffering: no\r\n\r\nchunk-one".to_vec(),
+        ),
+        (RECORD_STDERR, b"PHP Notice: midway".to_vec()),
+        (RECORD_STDOUT, b"chunk-two".to_vec()),
+        (RECORD_END_REQUEST, END_REQUEST_BODY.to_vec()),
+    ];
+    let fake_task = tokio::spawn(run_fake_fcgi_staged(
+        fcgi_listener,
+        records,
+        gate_rx,
+        StagedOptions::default(),
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let (router, _docroot) = streaming_router();
+    let (tx_shutdown, proxy_task) = spawn_route_proxy(
+        proxy_listener,
+        router,
+        Arc::new(StaticResolver {
+            backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+        }),
+    );
+
+    for _ in 0..3 {
+        gate_tx.send(()).await.unwrap();
+    }
+
+    let resp = tokio::time::timeout(
+        HARNESS_TIMEOUT,
+        client_request_streaming(proxy_addr, "app.test", "GET", "/stream"),
+    )
+    .await
+    .expect("response head must arrive before END_REQUEST");
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(
+        resp.headers().get("content-type").unwrap(),
+        "text/event-stream"
+    );
+    assert!(
+        resp.headers().get("content-length").is_none(),
+        "a streamed response with no PHP Content-Length must be chunked"
+    );
+    assert!(
+        resp.headers().get("x-accel-buffering").is_none(),
+        "X-Accel-Buffering is consumed by the proxy, not forwarded"
+    );
+
+    let mut body = resp.into_body();
+    let first = tokio::time::timeout(HARNESS_TIMEOUT, next_data_frame(&mut body))
+        .await
+        .expect("first body frame must arrive before END_REQUEST")
+        .unwrap();
+    assert_eq!(first, b"chunk-one");
+    let second = tokio::time::timeout(HARNESS_TIMEOUT, next_data_frame(&mut body))
+        .await
+        .expect("second body frame must arrive before END_REQUEST")
+        .unwrap();
+    assert_eq!(second, b"chunk-two");
+
+    gate_tx.send(()).await.unwrap();
+    let tail = tokio::time::timeout(HARNESS_TIMEOUT, body.collect())
+        .await
+        .unwrap()
+        .unwrap()
+        .to_bytes();
+    assert!(tail.is_empty());
+
+    let delivered = [first, second].concat();
+    assert!(
+        !delivered.windows(4).any(|w| w == b"PHP "),
+        "STDERR records must never appear in the response body"
+    );
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(HARNESS_TIMEOUT, proxy_task).await;
+    let _ = tokio::time::timeout(HARNESS_TIMEOUT, fake_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn php_content_length_passes_through_and_x_accel_is_stripped() {
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let payload =
+        b"Content-Type: text/plain\r\nContent-Length: 5\r\nX-Accel-Buffering: no\r\n\r\nhello"
+            .to_vec();
+    let fake_task = tokio::spawn(run_fake_fcgi(fcgi_listener, payload, captured));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let (router, _docroot) = streaming_router();
+    let (tx_shutdown, proxy_task) = spawn_route_proxy(
+        proxy_listener,
+        router,
+        Arc::new(StaticResolver {
+            backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+        }),
+    );
+
+    let (status, headers) = client_get_headers(proxy_addr, "app.test", "/sized").await;
+    assert_eq!(status, 200);
+    assert_eq!(headers.get("content-length").unwrap(), "5");
+    assert!(headers.get("transfer-encoding").is_none());
+    assert!(headers.get("x-accel-buffering").is_none());
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(HARNESS_TIMEOUT, proxy_task).await;
+    let _ = tokio::time::timeout(HARNESS_TIMEOUT, fake_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn head_request_drains_backend_instead_of_killing_the_script() {
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let (gate_tx, gate_rx) = tokio::sync::mpsc::channel::<()>(8);
+    let records = vec![
+        (
+            RECORD_STDOUT,
+            b"Content-Type: text/plain\r\n\r\nhello".to_vec(),
+        ),
+        (RECORD_END_REQUEST, END_REQUEST_BODY.to_vec()),
+    ];
+    let (responded_tx, responded_rx) = oneshot::channel();
+    let mut fake_task = tokio::spawn(run_fake_fcgi_staged(
+        fcgi_listener,
+        records,
+        gate_rx,
+        StagedOptions {
+            first_record: Some(responded_tx),
+            ..StagedOptions::default()
+        },
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let (router, _docroot) = streaming_router();
+    let (tx_shutdown, proxy_task) = spawn_route_proxy(
+        proxy_listener,
+        router,
+        Arc::new(StaticResolver {
+            backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+        }),
+    );
+
+    let request = tokio::spawn(async move {
+        let resp = client_request_streaming(proxy_addr, "app.test", "HEAD", "/").await;
+        let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
+        let mut body = resp.into_body();
+        let frame = next_data_frame(&mut body).await;
+        (status, headers, frame)
+    });
+
+    tokio::time::timeout(HARNESS_TIMEOUT, responded_rx)
+        .await
+        .expect("the backend must get as far as writing its head record")
+        .unwrap();
+    assert!(
+        tokio::time::timeout(NO_EOF_WINDOW, &mut fake_task)
+            .await
+            .is_err(),
+        "the backend saw EOF while holding END_REQUEST: the proxy closed the FCGI \
+         socket after the head and would have killed the PHP script"
+    );
+
+    gate_tx.send(()).await.unwrap();
+    let (status, headers, frame) = tokio::time::timeout(HARNESS_TIMEOUT, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(headers.get("content-type").unwrap(), "text/plain");
+    assert_eq!(
+        headers.get("content-length").unwrap(),
+        "5",
+        "HEAD must report the length the same GET would have sent; hyper writes \
+         no implicit one for HEAD, so the drained byte count has to supply it"
+    );
+    assert!(frame.is_none(), "a HEAD response carries no body");
+
+    let joined = tokio::time::timeout(HARNESS_TIMEOUT, fake_task)
+        .await
+        .unwrap();
+    assert!(joined.is_ok(), "the fake backend must not panic");
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(HARNESS_TIMEOUT, proxy_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_disconnect_mid_stream_closes_backend_socket() {
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let (_gate_tx, gate_rx) = tokio::sync::mpsc::channel::<()>(8);
+    let records = vec![(
+        RECORD_STDOUT,
+        b"Content-Type: text/event-stream\r\n\r\nfirst".to_vec(),
+    )];
+    let fake_task = tokio::spawn(run_fake_fcgi_staged(
+        fcgi_listener,
+        records,
+        gate_rx,
+        StagedOptions::default(),
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let (router, _docroot) = streaming_router();
+    let (tx_shutdown, proxy_task) = spawn_route_proxy(
+        proxy_listener,
+        router,
+        Arc::new(StaticResolver {
+            backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+        }),
+    );
+
+    let stream = TcpStream::connect(proxy_addr).await.unwrap();
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(io)
+        .await
+        .unwrap();
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method("GET")
+        .uri("/events")
+        .header("Host", "app.test")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = tokio::time::timeout(HARNESS_TIMEOUT, sender.send_request(req))
+        .await
+        .expect("the response head must arrive before END_REQUEST")
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let mut body = resp.into_body();
+    let first = tokio::time::timeout(HARNESS_TIMEOUT, next_data_frame(&mut body))
+        .await
+        .expect("the first flush must arrive before the backend goes idle")
+        .unwrap();
+    assert_eq!(first, b"first");
+
+    drop(body);
+    drop(sender);
+    conn_task.abort();
+
+    let joined = tokio::time::timeout(HARNESS_TIMEOUT, fake_task)
+        .await
+        .expect("the backend socket must close once the client is gone");
+    assert!(joined.is_ok(), "the fake backend must not panic");
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(HARNESS_TIMEOUT, proxy_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_post_does_not_deadlock_when_backend_responds_first() {
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let (gate_tx, gate_rx) = tokio::sync::mpsc::channel::<()>(8);
+    let records = vec![
+        (
+            RECORD_STDOUT,
+            b"Content-Type: text/plain\r\n\r\naccepted".to_vec(),
+        ),
+        (RECORD_END_REQUEST, END_REQUEST_BODY.to_vec()),
+    ];
+    let fake_task = tokio::spawn(run_fake_fcgi_staged(
+        fcgi_listener,
+        records,
+        gate_rx,
+        StagedOptions {
+            respond_before_stdin: true,
+            ..StagedOptions::default()
+        },
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let (router, _docroot) = streaming_router();
+    let (tx_shutdown, proxy_task) = spawn_route_proxy(
+        proxy_listener,
+        router,
+        Arc::new(StaticResolver {
+            backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+        }),
+    );
+
+    let upload = Bytes::from(vec![b'z'; 32 * 1024 * 1024]);
+    let exchange = async move {
+        let stream = TcpStream::connect(proxy_addr).await.unwrap();
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake::<_, http_body_util::Full<Bytes>>(io)
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/upload")
+            .header("Host", "app.test")
+            .body(http_body_util::Full::new(upload))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let mut body = resp.into_body();
+        assert_eq!(next_data_frame(&mut body).await.unwrap(), b"accepted");
+        gate_tx.send(()).await.unwrap();
+        body.collect().await.unwrap().to_bytes()
+    };
+
+    let rest = tokio::time::timeout(std::time::Duration::from_secs(30), exchange)
+        .await
+        .expect("the response must arrive while the request body is still being written");
+    assert!(rest.is_empty());
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(HARNESS_TIMEOUT, proxy_task).await;
+    let _ = tokio::time::timeout(HARNESS_TIMEOUT, fake_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backend_dying_mid_stream_fails_the_body_rather_than_truncating_it() {
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let (gate_tx, gate_rx) = tokio::sync::mpsc::channel::<()>(8);
+    let records = vec![
+        (
+            RECORD_STDOUT,
+            b"Content-Type: text/event-stream\r\n\r\nfirst".to_vec(),
+        ),
+        (RECORD_STDOUT, b"never sent".to_vec()),
+    ];
+    let fake_task = tokio::spawn(run_fake_fcgi_staged(
+        fcgi_listener,
+        records,
+        gate_rx,
+        StagedOptions::default(),
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let (router, _docroot) = streaming_router();
+    let (tx_shutdown, proxy_task) = spawn_route_proxy(
+        proxy_listener,
+        router,
+        Arc::new(StaticResolver {
+            backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+        }),
+    );
+
+    let resp = tokio::time::timeout(
+        HARNESS_TIMEOUT,
+        client_request_streaming(proxy_addr, "app.test", "GET", "/events"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let mut body = resp.into_body();
+    assert_eq!(
+        tokio::time::timeout(HARNESS_TIMEOUT, next_data_frame(&mut body))
+            .await
+            .unwrap()
+            .unwrap(),
+        b"first"
+    );
+
+    drop(gate_tx);
+    let outcome = tokio::time::timeout(HARNESS_TIMEOUT, body.collect())
+        .await
+        .expect("the truncated body must resolve, not hang");
+    assert!(
+        outcome.is_err(),
+        "a backend that disappeared mid-stream must not look like a clean end of body"
+    );
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(HARNESS_TIMEOUT, proxy_task).await;
+    let _ = tokio::time::timeout(HARNESS_TIMEOUT, fake_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_content_response_is_drained_and_carries_no_length() {
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let payload = b"Status: 204 No Content\r\nX-Marker: seen\r\n\r\n".to_vec();
+    let fake_task = tokio::spawn(run_fake_fcgi(fcgi_listener, payload, captured));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let (router, _docroot) = streaming_router();
+    let (tx_shutdown, proxy_task) = spawn_route_proxy(
+        proxy_listener,
+        router,
+        Arc::new(StaticResolver {
+            backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+        }),
+    );
+
+    let (status, headers) = client_get_headers(proxy_addr, "app.test", "/ping").await;
+    assert_eq!(status, 204);
+    assert_eq!(headers.get("x-marker").unwrap(), "seen");
+    assert!(headers.get("content-length").is_none());
+    assert!(headers.get("transfer-encoding").is_none());
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(HARNESS_TIMEOUT, proxy_task).await;
+    let _ = tokio::time::timeout(HARNESS_TIMEOUT, fake_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_rejected_before_stdin_is_read_still_reaches_the_client() {
+    let fcgi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fcgi_addr = fcgi_listener.local_addr().unwrap();
+    let (gate_tx, gate_rx) = tokio::sync::mpsc::channel::<()>(8);
+    let records = vec![
+        (
+            RECORD_STDOUT,
+            b"Status: 419 Page Expired\r\nContent-Type: text/plain\r\n\r\ntoken expired".to_vec(),
+        ),
+        (RECORD_END_REQUEST, END_REQUEST_BODY.to_vec()),
+    ];
+    let fake_task = tokio::spawn(run_fake_fcgi_staged(
+        fcgi_listener,
+        records,
+        gate_rx,
+        StagedOptions {
+            respond_before_stdin: true,
+            never_read_stdin: true,
+            ..StagedOptions::default()
+        },
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let (router, _docroot) = streaming_router();
+    let (tx_shutdown, proxy_task) = spawn_route_proxy(
+        proxy_listener,
+        router,
+        Arc::new(StaticResolver {
+            backend: Backend::PhpFpmTcp { addr: fcgi_addr },
+        }),
+    );
+
+    let upload = Bytes::from(vec![b'u'; 32 * 1024 * 1024]);
+    let exchange = async move {
+        let stream = TcpStream::connect(proxy_addr).await.unwrap();
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake::<_, http_body_util::Full<Bytes>>(io)
+                .await
+                .unwrap();
+        let conn_task = tokio::spawn(async move { conn.await.is_ok() });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/upload")
+            .header("Host", "app.test")
+            .body(http_body_util::Full::new(upload))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 419);
+        gate_tx.send(()).await.unwrap();
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .map(http_body_util::Collected::to_bytes);
+        let alive = tokio::time::timeout(std::time::Duration::from_millis(400), conn_task)
+            .await
+            .is_err();
+        drop(sender);
+        (body, alive)
+    };
+
+    let (body, reusable) = tokio::time::timeout(std::time::Duration::from_secs(30), exchange)
+        .await
+        .expect("the exchange must not stall");
+    assert_eq!(
+        body.expect("the client must be able to read the whole response"),
+        Bytes::from_static(b"token expired")
+    );
+    assert!(
+        reusable,
+        "the client connection was closed under an upload still in flight: the \
+         request writer was cut off at END_REQUEST, leaving hyper with a part-read \
+         request body, and hyper answers that by closing the read side"
+    );
+
+    let _ = tx_shutdown.send(());
+    let _ = tokio::time::timeout(HARNESS_TIMEOUT, proxy_task).await;
+    let _ = tokio::time::timeout(HARNESS_TIMEOUT, fake_task).await;
+}

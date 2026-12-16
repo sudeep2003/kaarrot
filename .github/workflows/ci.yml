@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/kaarrot-gui/package-lock.json
+
+      - name: Frontend — install
+        working-directory: apps/kaarrot-gui
+        run: npm ci
+
+      - name: Frontend — lint, test, build
+        working-directory: apps/kaarrot-gui
+        run: |
+          npm run lint
+          npm test
+          npm run build
+
+      - name: Companion binaries
+        run: cargo build -p kaarrotd -p kaarrot -p kaarrot-helper -p kaarrot-pool
+
+      - name: Rust — clippy
+        run: cargo clippy --workspace --all-targets
+
+      - name: Rust — tests
+        run: cargo test --workspace --no-fail-fast

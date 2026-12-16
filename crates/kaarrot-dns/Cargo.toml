@@ -1,0 +1,22 @@
+[package]
+name = "kaarrot-dns"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Authoritative *.test DNS responder + server wiring."
+
+[dependencies]
+kaarrot-core.workspace = true
+thiserror.workspace = true
+hickory-proto.workspace = true
+hickory-server.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+hickory-client.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

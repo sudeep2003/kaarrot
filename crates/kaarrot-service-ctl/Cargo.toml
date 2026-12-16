@@ -1,0 +1,16 @@
+[package]
+name = "kaarrot-service-ctl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Start/stop/restart control for the kaarrotd daemon service (launchd / systemd)."
+
+[dependencies]
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["user"] }
+
+[lints]
+workspace = true

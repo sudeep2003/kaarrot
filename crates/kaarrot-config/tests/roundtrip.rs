@@ -1,0 +1,148 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use kaarrot_config::{Config, PhpSection, Ports, ServiceInstance, SiteOverride};
+use kaarrot_core::domain::{PhpVersion, RouteRule, Site, Tld};
+
+const POPULATED: &str = r#"
+version = 1
+tld = "test"
+
+[ports]
+http = 8080
+https = 8443
+
+[php]
+default = "8.2"
+
+[parked]
+paths = ["docroot-a", "docroot-b"]
+
+[[linked]]
+name = "api"
+document_root = "docroot"
+php = "8.3"
+secure = true
+kind = "linked"
+front_controller = false
+
+[[overrides]]
+path = "docroot-a/blog"
+php = "8.4"
+secure = true
+front_controller = true
+
+[services]
+enabled = ["mysql", "redis"]
+
+[[route_rules.linked.api]]
+prefix = "/api"
+target = "api/index.php"
+
+[[route_rules.parked."docroot-a"]]
+prefix = "/"
+target = "index.html"
+"#;
+
+fn populated_expected() -> Config {
+    let mut c = Config::default();
+    c.tld = Tld::new("test").unwrap();
+    c.ports = Ports {
+        http: 8080,
+        https: 8443,
+        fallback_http: 8080,
+        fallback_https: 8443,
+    };
+    c.php = PhpSection {
+        default: PhpVersion::new(8, 2),
+        settings: std::collections::BTreeMap::new(),
+        extensions: std::collections::BTreeMap::new(),
+        version_settings: std::collections::BTreeMap::new(),
+        directives: std::collections::BTreeMap::new(),
+        pool: std::collections::BTreeMap::new(),
+    };
+    c.parked.paths.insert("docroot-a".to_string());
+    c.parked.paths.insert("docroot-b".to_string());
+    let mut site = Site::linked("api", "docroot", PhpVersion::new(8, 3)).unwrap();
+    site.set_secure(true);
+    site.set_front_controller(Some(false));
+    c.linked.push(site);
+    c.overrides.insert(
+        "docroot-a/blog".to_string(),
+        SiteOverride {
+            php: Some(PhpVersion::new(8, 4)),
+            secure: Some(true),
+            web_root: None,
+            wp_auto_login: None,
+            wp_auto_login_user: None,
+            front_controller: Some(true),
+        },
+    );
+    c.services
+        .instances
+        .insert("mysql".to_string(), ServiceInstance::default());
+    c.services
+        .instances
+        .insert("redis".to_string(), ServiceInstance::default());
+    c.route_rules.linked.insert(
+        "api".to_string(),
+        vec![RouteRule::new("/api", "api/index.php").unwrap()],
+    );
+    c.route_rules.parked.insert(
+        "docroot-a".to_string(),
+        vec![RouteRule::new("/", "index.html").unwrap()],
+    );
+    c
+}
+
+#[test]
+fn default_round_trip() {
+    let s = Config::default().to_toml().unwrap();
+    let back = Config::from_toml(&s).unwrap();
+    assert_eq!(back, Config::default());
+}
+
+#[test]
+fn populated_round_trip() {
+    let parsed = Config::from_toml(POPULATED).unwrap();
+    assert_eq!(parsed, populated_expected());
+    let s = parsed.to_toml().unwrap();
+    let back = Config::from_toml(&s).unwrap();
+    assert_eq!(back, parsed);
+}
+
+#[test]
+fn populated_round_trip_passes_validate() {
+    let parsed = Config::from_toml(POPULATED).unwrap();
+    parsed.validate().unwrap();
+}
+
+#[test]
+fn service_overrides_round_trip() {
+    let mut c = Config::default();
+    c.services.instances.insert(
+        "mysql".to_string(),
+        ServiceInstance {
+            overrides: std::collections::BTreeMap::from([
+                ("max_connections".to_string(), "500".to_string()),
+                ("innodb_buffer_pool_size".to_string(), "1G".to_string()),
+            ]),
+            ..ServiceInstance::default()
+        },
+    );
+    c.validate().unwrap();
+    let s = c.to_toml().unwrap();
+    let back = Config::from_toml(&s).unwrap();
+    assert_eq!(back, c);
+}
+
+#[test]
+fn default_to_toml_then_from_toml_pins_php_version_default() {
+    let s = Config::default().to_toml().unwrap();
+    let back = Config::from_toml(&s).unwrap();
+    assert_eq!(back.php.default, PhpVersion::new(8, 3));
+}

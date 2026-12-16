@@ -1,0 +1,32 @@
+[package]
+name = "kaarrot-helper"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Privileged one-shot for Kaarrot: hosts-file write, CA install, resolver install, setcap, pf port redirects."
+
+[[bin]]
+name = "kaarrot-helper"
+path = "src/main.rs"
+
+[dependencies]
+kaarrot-core.workspace = true
+kaarrot-platform.workspace = true
+clap.workspace = true
+thiserror.workspace = true
+hex.workspace = true
+pem.workspace = true
+sha2.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+schannel.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+kaarrot-depcheck.workspace = true
+kaarrot-tls.workspace = true
+time.workspace = true
+
+[lints]
+workspace = true

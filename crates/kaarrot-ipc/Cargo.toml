@@ -1,0 +1,24 @@
+[package]
+name = "kaarrot-ipc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kaarrot-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+directories.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+
+[features]
+default = []
+transport = ["dep:tokio"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "io-util"] }
+
+[lints]
+workspace = true

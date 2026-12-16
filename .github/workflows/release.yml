@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    env:
+      KAARROT_UPDATE_PUBLIC_KEY: ${{ vars.KAARROT_UPDATE_PUBLIC_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Tag matches the app version
+        shell: bash
+        run: |
+          v="$(node -p "require('./apps/kaarrot-gui/src-tauri/tauri.conf.json').version")"
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != app version v$v"; exit 1; }
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/kaarrot-gui/package-lock.json
+
+      - name: Frontend — install
+        working-directory: apps/kaarrot-gui
+        run: npm ci
+
+      - name: Build the installer
+        working-directory: apps/kaarrot-gui
+        run: npm run tauri:release
+
+      - name: Build the CLI-only installer
+        working-directory: apps/kaarrot-gui
+        run: npm run cli:installer
+
+      - name: Package the CLI-only download
+        shell: bash
+        run: |
+          mkdir cli
+          cp target/release/{kaarrot,kaarrotd,kaarrot-helper,kaarrot-pool}.exe LICENSE cli/
+          cd cli && 7z a -tzip "../target/release/bundle/nsis/kaarrot-cli_${GITHUB_REF_NAME#v}_x64.zip" .
+
+      - name: Draft the release
+        shell: bash
+        working-directory: target/release/bundle/nsis
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum *-setup.exe *.zip > SHA256SUMS
+          pre=""; case "$GITHUB_REF_NAME" in *-*) pre="--prerelease";; esac
+          gh release create "$GITHUB_REF_NAME" *-setup.exe *.zip SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --draft $pre --generate-notes --title "Kaarrot $GITHUB_REF_NAME"

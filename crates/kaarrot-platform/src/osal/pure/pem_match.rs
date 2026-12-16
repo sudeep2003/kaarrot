@@ -1,0 +1,221 @@
+use std::path::PathBuf;
+
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PemMatch {
+    pub path: PathBuf,
+    pub block_index: usize,
+}
+
+pub fn find_by_fingerprint(
+    blobs: &[(PathBuf, Vec<u8>)],
+    fingerprint: &[u8; 32],
+) -> Result<Option<PemMatch>, PathBuf> {
+    for (path, bytes) in blobs {
+        let parsed = pem::parse_many(bytes).map_err(|_| path.clone())?;
+        let mut block_index = 0usize;
+        for block in parsed {
+            if block.tag() == "CERTIFICATE" {
+                let mut hasher = Sha256::new();
+                hasher.update(block.contents());
+                let digest = hasher.finalize();
+                if digest.as_slice() == fingerprint.as_slice() {
+                    return Ok(Some(PemMatch {
+                        path: path.clone(),
+                        block_index,
+                    }));
+                }
+                block_index += 1;
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[must_use]
+pub fn sha256(der: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(der);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(hasher.finalize().as_slice());
+    out
+}
+
+#[must_use]
+pub fn der_to_pem(der: &[u8]) -> String {
+    let block = pem::Pem::new("CERTIFICATE", der.to_vec());
+    pem::encode(&block)
+}
+
+#[must_use]
+pub fn fingerprint_of_first_cert_in_pem(pem_text: &str) -> Option<[u8; 32]> {
+    let parsed = pem::parse_many(pem_text.as_bytes()).ok()?;
+    let cert = parsed.into_iter().find(|b| b.tag() == "CERTIFICATE")?;
+    Some(sha256(cert.contents()))
+}
+
+#[must_use]
+pub fn cert_der_for_fingerprint(
+    blobs: &[(PathBuf, Vec<u8>)],
+    fingerprint: &[u8; 32],
+) -> Option<Vec<u8>> {
+    for (_path, bytes) in blobs {
+        let Ok(parsed) = pem::parse_many(bytes) else {
+            continue;
+        };
+        for block in parsed {
+            if block.tag() == "CERTIFICATE" && sha256(block.contents()) == *fingerprint {
+                return Some(block.contents().to_vec());
+            }
+        }
+    }
+    None
+}
+
+#[must_use]
+pub fn first_cert_der(pem_bytes: &[u8]) -> Option<Vec<u8>> {
+    pem::parse_many(pem_bytes)
+        .ok()?
+        .into_iter()
+        .find(|b| b.tag() == "CERTIFICATE")
+        .map(pem::Pem::into_contents)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod tests {
+    use super::*;
+
+    fn fake_cert_pem(body: &[u8]) -> String {
+        der_to_pem(body)
+    }
+
+    #[test]
+    fn finds_single_match_in_single_blob() {
+        let body = b"hello world DER bytes";
+        let fp = sha256(body);
+        let pem_text = fake_cert_pem(body);
+        let blobs = vec![(PathBuf::from("/etc/anchor.crt"), pem_text.into_bytes())];
+        let m = find_by_fingerprint(&blobs, &fp).unwrap().unwrap();
+        assert_eq!(m.path, PathBuf::from("/etc/anchor.crt"));
+        assert_eq!(m.block_index, 0);
+    }
+
+    #[test]
+    fn returns_none_when_no_match() {
+        let body = b"hello";
+        let pem_text = fake_cert_pem(body);
+        let blobs = vec![(PathBuf::from("/etc/anchor.crt"), pem_text.into_bytes())];
+        let unrelated = [0u8; 32];
+        assert!(find_by_fingerprint(&blobs, &unrelated).unwrap().is_none());
+    }
+
+    #[test]
+    fn finds_match_in_second_blob() {
+        let target = b"target cert body";
+        let other = b"other cert body";
+        let fp = sha256(target);
+        let blob1 = (
+            PathBuf::from("/etc/a.crt"),
+            fake_cert_pem(other).into_bytes(),
+        );
+        let blob2 = (
+            PathBuf::from("/etc/b.crt"),
+            fake_cert_pem(target).into_bytes(),
+        );
+        let m = find_by_fingerprint(&[blob1, blob2], &fp).unwrap().unwrap();
+        assert_eq!(m.path, PathBuf::from("/etc/b.crt"));
+        assert_eq!(m.block_index, 0);
+    }
+
+    #[test]
+    fn multi_block_file_reports_correct_index() {
+        let target = b"target cert body";
+        let earlier = b"earlier cert body";
+        let fp = sha256(target);
+        let mut combined = fake_cert_pem(earlier);
+        combined.push_str(&fake_cert_pem(target));
+        let blobs = vec![(PathBuf::from("/etc/multi.crt"), combined.into_bytes())];
+        let m = find_by_fingerprint(&blobs, &fp).unwrap().unwrap();
+        assert_eq!(m.block_index, 1);
+    }
+
+    #[test]
+    fn cert_der_for_fingerprint_returns_matched_block_der() {
+        let target = b"target cert body";
+        let earlier = b"earlier cert body";
+        let fp = sha256(target);
+        let mut combined = fake_cert_pem(earlier);
+        combined.push_str(&fake_cert_pem(target));
+        let blobs = vec![(PathBuf::from("/etc/multi.crt"), combined.into_bytes())];
+        assert_eq!(
+            cert_der_for_fingerprint(&blobs, &fp).as_deref(),
+            Some(&target[..])
+        );
+    }
+
+    #[test]
+    fn cert_der_for_fingerprint_none_when_absent_or_unparseable() {
+        let blobs = vec![
+            (
+                PathBuf::from("/etc/a.crt"),
+                fake_cert_pem(b"a").into_bytes(),
+            ),
+            (PathBuf::from("/etc/junk.crt"), b"not pem".to_vec()),
+        ];
+        assert!(cert_der_for_fingerprint(&blobs, &[0u8; 32]).is_none());
+    }
+
+    #[test]
+    fn ignores_non_certificate_blocks() {
+        let target = b"target cert body";
+        let fp = sha256(target);
+        let mut combined = pem::encode(&pem::Pem::new("PRIVATE KEY", b"keymat".to_vec()));
+        combined.push_str(&fake_cert_pem(target));
+        let blobs = vec![(PathBuf::from("/etc/m.crt"), combined.into_bytes())];
+        let m = find_by_fingerprint(&blobs, &fp).unwrap().unwrap();
+        assert_eq!(m.block_index, 0);
+    }
+
+    #[test]
+    fn blob_without_certificate_blocks_returns_none() {
+        let blobs = vec![(PathBuf::from("/etc/empty.crt"), b"not pem".to_vec())];
+        assert!(find_by_fingerprint(&blobs, &[0u8; 32]).unwrap().is_none());
+    }
+
+    #[test]
+    fn malformed_pem_with_broken_header_returns_err() {
+        let bad = b"-----BEGIN CERTIFICATE-----\n!!not base64!!\n-----END CERTIFICATE-----\n";
+        let blobs = vec![(PathBuf::from("/etc/bad.crt"), bad.to_vec())];
+        let res = find_by_fingerprint(&blobs, &[0u8; 32]);
+        match res {
+            Ok(None) | Err(_) => {}
+            Ok(Some(_)) => panic!("unexpected match against garbage"),
+        }
+    }
+
+    #[test]
+    fn empty_blob_list_returns_none() {
+        assert!(find_by_fingerprint(&[], &[0u8; 32]).unwrap().is_none());
+    }
+
+    #[test]
+    fn fingerprint_of_first_cert_in_pem_works() {
+        let body = b"some der";
+        let pem_text = fake_cert_pem(body);
+        let fp = fingerprint_of_first_cert_in_pem(&pem_text).unwrap();
+        assert_eq!(fp, sha256(body));
+    }
+
+    #[test]
+    fn fingerprint_of_first_cert_returns_none_on_non_certificate_only() {
+        let pem_text = pem::encode(&pem::Pem::new("PRIVATE KEY", b"k".to_vec()));
+        assert!(fingerprint_of_first_cert_in_pem(&pem_text).is_none());
+    }
+}

@@ -1,0 +1,94 @@
+[package]
+name = "kaarrotd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Kaarrot daemon — owns RuntimeState, hosts the IPC server, supervises services."
+
+[lib]
+name = "kaarrotd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kaarrotd"
+path = "src/main.rs"
+
+[features]
+default = []
+pacman = ["kaarrot-update/pacman"]
+rpm = ["kaarrot-update/rpm"]
+
+[dependencies]
+kaarrot-core.workspace = true
+kaarrot-ipc = { workspace = true, features = ["transport"] }
+kaarrot-platform.workspace = true
+kaarrot-db.workspace = true
+kaarrot-binaries.workspace = true
+kaarrot-vhost.workspace = true
+kaarrot-php.workspace = true
+kaarrot-tooling.workspace = true
+kaarrot-watcher.workspace = true
+kaarrot-services.workspace = true
+kaarrot-tls.workspace = true
+kaarrot-apps.workspace = true
+kaarrot-projects.workspace = true
+kaarrot-config.workspace = true
+kaarrot-dns.workspace = true
+kaarrot-doctor.workspace = true
+kaarrot-mail.workspace = true
+kaarrot-proxy.workspace = true
+kaarrot-release-manifest.workspace = true
+kaarrot-tunnel.workspace = true
+kaarrot-update.workspace = true
+
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+interprocess.workspace = true
+sqlx.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+futures-util.workspace = true
+sysinfo.workspace = true
+sha2.workspace = true
+x509-parser.workspace = true
+directories.workspace = true
+thiserror.workspace = true
+semver.workspace = true
+hex.workspace = true
+rand.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+flate2.workspace = true
+tar.workspace = true
+zip.workspace = true
+time.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+rustls = { workspace = true, features = ["ring"] }
+rustls-pki-types = { workspace = true, features = ["alloc", "std"] }
+tokio-rustls.workspace = true
+tracing-appender = "0.2"
+fs4 = { version = "0.13", features = ["sync"] }
+subtle = "2"
+webpki-roots = "1"
+notify-debouncer-mini = "0.7"
+
+[target.'cfg(windows)'.dependencies]
+widestring.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["user"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+minisign.workspace = true
+kaarrot-depcheck.workspace = true
+
+[lints]
+workspace = true

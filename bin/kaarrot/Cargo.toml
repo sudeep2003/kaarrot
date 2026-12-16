@@ -1,0 +1,54 @@
+[package]
+name = "kaarrot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "kaarrot — command-line control for the Kaarrot daemon (kaarrotd)."
+
+[[bin]]
+name = "kaarrot"
+path = "src/main.rs"
+
+[lib]
+name = "kaarrot"
+path = "src/lib.rs"
+
+[dependencies]
+kaarrot-client.workspace = true
+kaarrot-ipc = { workspace = true, features = ["transport"] }
+
+clap.workspace = true
+clap_complete.workspace = true
+indicatif.workspace = true
+rpassword.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+
+kaarrot-core.workspace = true
+kaarrot-config.workspace = true
+kaarrot-mcp.workspace = true
+kaarrot-platform.workspace = true
+kaarrot-service-ctl.workspace = true
+kaarrot-update.workspace = true
+zip.workspace = true
+interprocess.workspace = true
+thiserror.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["user"] }
+
+[dev-dependencies]
+minisign = "0.7"
+tempfile.workspace = true
+sysinfo.workspace = true
+
+[features]
+default = []
+base-e2e = []
+
+[lints]
+workspace = true

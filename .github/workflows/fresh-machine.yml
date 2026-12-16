@@ -1,0 +1,96 @@
+name: Fresh machine
+
+on:
+  workflow_dispatch:
+    inputs:
+      binaries:
+        description: Binaries to install, comma-separated
+        default: apache,php-8.4,mysql,nginx,redis
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fresh-machine-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fresh-machine:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/kaarrot-gui/package-lock.json
+
+      - name: Frontend - install
+        working-directory: apps/kaarrot-gui
+        run: npm ci
+
+      - name: Build the release installer
+        working-directory: apps/kaarrot-gui
+        run: npm run tauri:release
+
+      - name: Build the CLI-only installer
+        working-directory: apps/kaarrot-gui
+        run: npm run cli:installer
+
+      - name: Stage the installer
+        shell: pwsh
+        run: |
+          $in = Join-Path $env:RUNNER_TEMP 'fm\in'
+          New-Item -ItemType Directory -Force -Path $in | Out-Null
+          Copy-Item target\release\bundle\nsis\*-setup.exe $in
+
+      - name: Free port 80
+        shell: pwsh
+        run: |
+          $held = { Get-NetTCPConnection -LocalPort 80 -State Listen -ErrorAction SilentlyContinue }
+          if (& $held) {
+            Stop-Service W3SVC, WAS -Force -ErrorAction SilentlyContinue
+            Set-Service W3SVC -StartupType Disabled -ErrorAction SilentlyContinue
+          }
+          if (& $held) {
+            netsh http show servicestate
+            net stop http /y
+          }
+          if (& $held) { Write-Warning 'port 80 is still in use' } else { 'port 80 is free' }
+          exit 0
+
+      - name: Run the fresh-machine suite
+        shell: powershell
+        env:
+          BINARIES: ${{ inputs.binaries }}
+        run: |
+          $binaries = if ($env:BINARIES) { $env:BINARIES } else { 'apache,php-8.4,mysql,nginx,redis' }
+          & .\scripts\fresh-machine\guest\Invoke-FreshMachineSuite.ps1 `
+            -InDir (Join-Path $env:RUNNER_TEMP 'fm\in') `
+            -OutDir (Join-Path $env:RUNNER_TEMP 'fm\out') `
+            -Binaries $binaries `
+            -NodeExe (Get-Command node).Source
+          exit $LASTEXITCODE
+
+      - name: Report to the job summary
+        if: always()
+        shell: pwsh
+        run: |
+          $report = Join-Path $env:RUNNER_TEMP 'fm\out\report.md'
+          if (Test-Path $report) { Get-Content $report -Raw | Add-Content $env:GITHUB_STEP_SUMMARY }
+
+      - name: Keep the evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fresh-machine-${{ github.run_number }}
+          path: ${{ runner.temp }}/fm/out
+          retention-days: 30

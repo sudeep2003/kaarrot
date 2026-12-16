@@ -1,0 +1,354 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use kaarrot_ipc::base::{
+    decode_message, encode_message,
+    types::{PhpVersion, Site},
+    CaStatus, Diagnosis, DiagnosisCode, ErrorCode, FixReport, FixResult, IpcError, PhpPoolStatus,
+    PoolRunState, PortStatus, Request, Response, RouteRuleEntry, Severity, SiteCounts,
+    StatusReport,
+};
+
+fn assert_request_roundtrips(r: Request) {
+    let bytes = encode_message(&r).unwrap();
+    let back: Request = decode_message(&bytes).unwrap();
+    assert_eq!(back, r);
+}
+
+fn assert_response_roundtrips(r: Response) {
+    let bytes = encode_message(&r).unwrap();
+    let back: Response = decode_message(&bytes).unwrap();
+    assert_eq!(back, r);
+}
+
+#[test]
+fn encode_then_decode_request_roundtrip() {
+    assert_request_roundtrips(Request::Ping);
+    assert_request_roundtrips(Request::ListSites);
+    assert_request_roundtrips(Request::Park {
+        path: PathBuf::from("/srv/foo"),
+    });
+    assert_request_roundtrips(Request::Link {
+        name: "foo".into(),
+        path: PathBuf::from("/srv/foo"),
+    });
+    assert_request_roundtrips(Request::Unlink { name: "foo".into() });
+    assert_request_roundtrips(Request::ListParked);
+    assert_request_roundtrips(Request::Unpark {
+        path: "/srv/sites".into(),
+    });
+    assert_request_roundtrips(Request::SetPhp {
+        name: "foo".into(),
+        version: PhpVersion::new(8, 3),
+    });
+    assert_request_roundtrips(Request::SetSecure {
+        name: "foo".into(),
+        secure: true,
+    });
+    assert_request_roundtrips(Request::DaemonInfo);
+    assert_request_roundtrips(Request::InstallPhp {
+        version: PhpVersion::new(8, 5),
+        confirm_legacy: false,
+    });
+    assert_request_roundtrips(Request::SetDefaultPhp {
+        version: PhpVersion::new(8, 4),
+    });
+    assert_request_roundtrips(Request::ListPhp);
+    assert_request_roundtrips(Request::UpdatePhp {
+        version: Some(PhpVersion::new(8, 5)),
+    });
+    assert_request_roundtrips(Request::UpdatePhp { version: None });
+    assert_request_roundtrips(Request::CheckPhpUpdates);
+    assert_request_roundtrips(Request::Status);
+    assert_request_roundtrips(Request::Diagnose);
+    assert_request_roundtrips(Request::DoctorFix);
+    assert_request_roundtrips(Request::SetMcpEnabled { enabled: true });
+    assert_request_roundtrips(Request::CheckUpdate {
+        channel: Some(kaarrot_ipc::base::Channel::Edge),
+    });
+    assert_request_roundtrips(Request::CheckUpdate { channel: None });
+    assert_request_roundtrips(Request::CachedUpdateStatus);
+    assert_request_roundtrips(Request::SetUpdateChannel {
+        channel: kaarrot_ipc::base::Channel::Stable,
+    });
+    assert_request_roundtrips(Request::ListGroups);
+    assert_request_roundtrips(Request::CreateGroup {
+        name: "Blog".into(),
+    });
+    assert_request_roundtrips(Request::DeleteGroup {
+        name: "Blog".into(),
+    });
+    assert_request_roundtrips(Request::SetGroupOrder {
+        order: vec!["Blog".into(), "Shop".into()],
+    });
+    assert_request_roundtrips(Request::SetSiteGroup {
+        site: "app".into(),
+        group: Some("Blog".into()),
+    });
+    assert_request_roundtrips(Request::SetSiteGroup {
+        site: "app".into(),
+        group: None,
+    });
+    assert_request_roundtrips(Request::RenameGroup {
+        from: "Blog".into(),
+        to: "Journal".into(),
+    });
+    assert_request_roundtrips(Request::AddRouteRule {
+        site: "portal".into(),
+        prefix: "/api".into(),
+        target: "api/index.php".into(),
+    });
+    assert_request_roundtrips(Request::RemoveRouteRule {
+        site: "portal".into(),
+        prefix: "/api".into(),
+    });
+    assert_request_roundtrips(Request::ListRoutes);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn encode_then_decode_response_roundtrip() {
+    assert_response_roundtrips(Response::Pong);
+    assert_response_roundtrips(Response::Ok);
+    assert_response_roundtrips(Response::Info {
+        dns_addr: "127.0.0.1:1053".parse().unwrap(),
+        tld: "test".into(),
+        ca_path: PathBuf::from("/x/ca.cert.pem"),
+        ca_fingerprint: "ab".repeat(32),
+        http_port: 8080,
+        https_port: 8443,
+        fallback_http: 8080,
+        fallback_https: 8443,
+        dns_port: 1053,
+        lan_ip: Some("192.168.1.42".parse().unwrap()),
+    });
+    assert_response_roundtrips(Response::PhpVersions {
+        installed: vec![PhpVersion::new(8, 3), PhpVersion::new(8, 5)],
+        default: PhpVersion::new(8, 5),
+        updates: vec![],
+        settings: BTreeMap::new(),
+        version_settings: Box::new(BTreeMap::new()),
+        directives: Box::new(BTreeMap::new()),
+        pool: Box::new(BTreeMap::new()),
+    });
+    assert_response_roundtrips(Response::PhpVersions {
+        installed: vec![PhpVersion::new(8, 5)],
+        default: PhpVersion::new(8, 5),
+        updates: vec![kaarrot_ipc::base::PhpUpdate {
+            version: PhpVersion::new(8, 5),
+            installed: "8.5.6".into(),
+            latest: "8.5.7".into(),
+        }],
+        settings: BTreeMap::from([("memory_limit".to_string(), "512M".to_string())]),
+        version_settings: Box::new(BTreeMap::from([(
+            PhpVersion::new(8, 5),
+            BTreeMap::from([("memory_limit".to_string(), "1G".to_string())]),
+        )])),
+        directives: Box::new(BTreeMap::from([(
+            PhpVersion::new(8, 5),
+            BTreeMap::from([("xdebug.mode".to_string(), "debug".to_string())]),
+        )])),
+        pool: Box::new(BTreeMap::from([(
+            PhpVersion::new(8, 5),
+            BTreeMap::from([("max_children".to_string(), "32".to_string())]),
+        )])),
+    });
+    assert_response_roundtrips(Response::Parked { paths: vec![] });
+    assert_response_roundtrips(Response::Parked {
+        paths: vec!["/a".into(), "/b".into()],
+    });
+    assert_response_roundtrips(Response::Sites { sites: vec![] });
+    let site = Site::parked("foo", "/srv/foo", PhpVersion::new(8, 3)).unwrap();
+    assert_response_roundtrips(Response::Sites {
+        sites: vec![kaarrot_ipc::base::SiteEntry {
+            site: site.clone(),
+            is_wordpress: false,
+            primary_domain: None,
+            domains: vec![],
+            apex_shadowed_by: None,
+            uses_front_controller: false,
+            is_laravel: false,
+        }],
+    });
+    assert_response_roundtrips(Response::Sites {
+        sites: vec![kaarrot_ipc::base::SiteEntry {
+            site,
+            is_wordpress: true,
+            primary_domain: Some("corp.test".into()),
+            domains: vec!["corp.test".into(), "*.blog.test".into()],
+            apex_shadowed_by: Some("shop".into()),
+            uses_front_controller: true,
+            is_laravel: false,
+        }],
+    });
+    for code in [
+        ErrorCode::NotFound,
+        ErrorCode::AlreadyExists,
+        ErrorCode::InvalidPath,
+        ErrorCode::Internal,
+    ] {
+        assert_response_roundtrips(Response::Error {
+            code,
+            message: "x".into(),
+        });
+    }
+    assert_response_roundtrips(Response::Status {
+        report: Box::new(StatusReport {
+            daemon_pid: 4242,
+            uptime_secs: 7,
+            daemon_rss_bytes: Some(2048),
+            tld: "test".into(),
+            http: PortStatus {
+                requested: 80,
+                bound: 80,
+                fell_back: false,
+            },
+            https: PortStatus {
+                requested: 443,
+                bound: 8443,
+                fell_back: true,
+            },
+            dns_addr: "127.0.0.1:1053".parse().unwrap(),
+            ca: CaStatus {
+                path: PathBuf::from("/x/ca.cert.pem"),
+                fingerprint: "ab".repeat(32),
+                trusted_system: None,
+                php_trusts_ca: Some(true),
+                browser_trust: Some(kaarrot_ipc::base::BrowserTrust::Untrusted),
+            },
+            resolver_installed: Some(false),
+            port_redirect: Some(true),
+            foreign_web_listener: Some(true),
+            resolver_backup: None,
+            default_php: PhpVersion::new(8, 5),
+            php: vec![PhpPoolStatus {
+                version: PhpVersion::new(8, 5),
+                installed_patch: Some("8.5.6".into()),
+                state: PoolRunState::Stopped,
+                pid: None,
+                listen: None,
+                rss_bytes: None,
+                update_available: Some("8.5.7".into()),
+            }],
+            sites: SiteCounts {
+                parked: 1,
+                linked: 0,
+                secured: 0,
+            },
+            load_avg: None,
+            daemon_version: "2.0.1".into(),
+            services: vec![],
+            mail: None,
+            web_unbound: Some(kaarrot_ipc::base::UnboundWeb {
+                http: 8080,
+                https: 8443,
+            }),
+            dns_unbound: Some(1053),
+            boot_id: Some(42),
+            shared_sites: 3,
+            symlink_protection: false,
+            mcp_enabled: true,
+            shadows: vec![kaarrot_ipc::base::DomainShadow {
+                site: "blog".into(),
+                shadowed_by: "shop".into(),
+            }],
+            lan_enabled: true,
+            lan_ip: Some("192.168.1.42".parse().unwrap()),
+            lan_setup_bound: Some(true),
+            port_redirect_targets: None,
+            lan_redirect_targets: None,
+        }),
+    });
+    assert_response_roundtrips(Response::Diagnoses {
+        items: vec![Diagnosis {
+            code: DiagnosisCode::AllGood,
+            severity: Severity::Ok,
+            title: "all good".into(),
+            detail: String::new(),
+            remedy: None,
+        }],
+    });
+    assert_response_roundtrips(Response::DoctorFix {
+        report: FixReport {
+            performed: vec![FixResult {
+                code: DiagnosisCode::FpmPoolFailed,
+                ok: true,
+                message: "restarted".into(),
+            }],
+            manual: vec![Diagnosis {
+                code: DiagnosisCode::ResolverNotInstalled,
+                severity: Severity::Warn,
+                title: "resolver".into(),
+                detail: String::new(),
+                remedy: Some("sudo kaarrot elevate resolver".into()),
+            }],
+        },
+    });
+    assert_response_roundtrips(Response::UpdateStatus {
+        current: "2.0.2-rc.3".into(),
+        latest_stable: Some("2.0.1".into()),
+        latest_edge: Some("2.0.2-rc.3".into()),
+        channel: kaarrot_ipc::base::Channel::Edge,
+        available: true,
+        target: Some("2.0.2-rc.3".into()),
+        ahead_of_stable: false,
+        source: kaarrot_ipc::base::UpdateSource::Cached,
+        checked_at_epoch: Some(1_719_445_200),
+    });
+    assert_response_roundtrips(Response::Groups {
+        order: vec!["Blog".into(), "Shop".into()],
+        members: std::collections::BTreeMap::from([("app".to_string(), "Blog".to_string())]),
+    });
+    assert_response_roundtrips(Response::Routes {
+        rules: vec![RouteRuleEntry {
+            site: "portal".into(),
+            prefix: "/api".into(),
+            target: "api/index.php".into(),
+        }],
+    });
+}
+
+#[test]
+fn decode_rejects_unknown_type_tag() {
+    let bytes = br#"{"type":"this_is_not_a_known_variant"}"#;
+    let err = decode_message::<Request>(bytes).unwrap_err();
+    assert!(matches!(err, IpcError::Decode(_)), "got {err:?}");
+}
+
+#[test]
+fn decode_rejects_missing_required_field() {
+    let bytes = br#"{"type":"link","name":"foo"}"#;
+    let err = decode_message::<Request>(bytes).unwrap_err();
+    assert!(matches!(err, IpcError::Decode(_)), "got {err:?}");
+}
+
+#[test]
+fn decode_accepts_unknown_envelope_field() {
+    let bytes = br#"{"type":"ping","__extra":42}"#;
+    let r: Request = decode_message(bytes).unwrap();
+    assert_eq!(r, Request::Ping);
+}
+
+#[test]
+fn decode_tolerates_unknown_field_inside_wire_site_entry() {
+    let bytes = br#"{"type":"sites","sites":[{"name":"foo","document_root":"/srv/foo","php":"8.3","secure":false,"kind":"parked","surprise":1}]}"#;
+    let r: Response = decode_message(bytes).unwrap();
+    match r {
+        Response::Sites { sites } => assert_eq!(sites.len(), 1),
+        other => panic!("expected Sites, got {other:?}"),
+    }
+}
+
+#[test]
+fn decode_rejects_unknown_error_code() {
+    let bytes = br#"{"type":"error","code":"rate_limited","message":"x"}"#;
+    let err = decode_message::<Response>(bytes).unwrap_err();
+    assert!(matches!(err, IpcError::Decode(_)), "got {err:?}");
+}

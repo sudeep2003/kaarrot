@@ -1,0 +1,18 @@
+[package]
+name = "kaarrot-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Persisted TOML configuration for Kaarrot."
+readme = "README.md"
+
+[dependencies]
+kaarrot-core.workspace = true
+serde.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

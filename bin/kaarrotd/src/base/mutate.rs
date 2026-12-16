@@ -1,0 +1,2668 @@
+use std::path::PathBuf;
+
+use kaarrot_config::{Config, DomainDelta};
+use kaarrot_core::domain::{
+    Domain, PhpVersion, ProxyRule, ProxySite, RouteRule, Site, SiteKind, SiteRouter, UpstreamTarget,
+};
+use kaarrot_ipc::base::{ErrorCode, Request};
+
+#[derive(Debug, thiserror::Error)]
+pub enum MutateError {
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    AlreadyExists(String),
+    #[error("{0}")]
+    Invalid(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    pub summary: String,
+}
+
+fn override_key(site: &Site) -> String {
+    site.document_root().to_string_lossy().into_owned()
+}
+
+pub(crate) fn not_found_site(cfg: &Config, name_lc: &str) -> MutateError {
+    if cfg.proxies.iter().any(|p| p.name() == name_lc) {
+        MutateError::NotFound(format!(
+            "no site named {name_lc} ({name_lc} is a proxy - this command applies only to sites)"
+        ))
+    } else {
+        MutateError::NotFound(format!("no site named {name_lc}"))
+    }
+}
+
+pub fn apply(
+    cfg: &mut Config,
+    router: &SiteRouter,
+    req: &Request,
+    canonical: Option<PathBuf>,
+    default_php: PhpVersion,
+) -> Result<Applied, MutateError> {
+    match req {
+        Request::Park { .. } => apply_park(cfg, canonical),
+        Request::Link { name, .. } => apply_link(cfg, name, canonical, default_php),
+        Request::Unpark { path } => Ok(apply_unpark(cfg, path)),
+        Request::Unlink { name } => apply_unlink(cfg, router, name),
+        Request::SetPhp { name, version } => apply_set_php(cfg, router, name, *version),
+        Request::SetSecure { name, secure } => apply_set_secure(cfg, router, name, *secure),
+        Request::SetWordpressAutoLogin {
+            name,
+            enabled,
+            user,
+        } => apply_set_wordpress_auto_login(cfg, router, name, *enabled, user.clone()),
+        Request::SetFrontController { name, enabled } => {
+            apply_set_front_controller(cfg, router, name, *enabled)
+        }
+        Request::AddDomain { name, domain } => apply_add_domain(cfg, router, name, domain),
+        Request::RemoveDomain { name, domain } => apply_remove_domain(cfg, router, name, domain),
+        Request::SetPrimaryDomain { name, domain } => {
+            apply_set_primary_domain(cfg, router, name, domain)
+        }
+        Request::ResetDomains { name } => apply_reset_domains(cfg, router, name),
+        Request::AddProxy { name, url } => apply_add_proxy(cfg, router, name, url),
+        Request::RemoveProxy { name } => apply_remove_proxy(cfg, name),
+        Request::AddProxyRule { site, prefix, url } => {
+            apply_add_proxy_rule(cfg, router, site, prefix, url)
+        }
+        Request::RemoveProxyRule { site, prefix } => {
+            apply_remove_proxy_rule(cfg, router, site, prefix)
+        }
+        Request::AddRouteRule {
+            site,
+            prefix,
+            target,
+        } => apply_add_route_rule(cfg, router, site, prefix, target),
+        Request::RemoveRouteRule { site, prefix } => {
+            apply_remove_route_rule(cfg, router, site, prefix)
+        }
+        Request::CreateGroup { name } => apply_create_group(cfg, name),
+        Request::DeleteGroup { name } => Ok(apply_delete_group(cfg, name)),
+        Request::SetGroupOrder { order } => apply_set_group_order(cfg, order),
+        Request::SetSiteGroup { site, group } => apply_set_site_group(cfg, site, group.as_deref()),
+        Request::RenameGroup { from, to } => apply_rename_group(cfg, from, to),
+        _ => Err(MutateError::Invalid("unsupported request".into())),
+    }
+}
+
+fn apply_park(cfg: &mut Config, canonical: Option<PathBuf>) -> Result<Applied, MutateError> {
+    let path = canonical.ok_or_else(|| MutateError::Invalid("park requires a path".into()))?;
+    let stored = path.to_string_lossy().into_owned();
+    let added = cfg.parked.paths.insert(stored.clone());
+    Ok(Applied {
+        summary: if added {
+            format!("parked {stored}")
+        } else {
+            format!("already parked {stored}")
+        },
+    })
+}
+
+fn apply_link(
+    cfg: &mut Config,
+    name: &str,
+    canonical: Option<PathBuf>,
+    default_php: PhpVersion,
+) -> Result<Applied, MutateError> {
+    let path = canonical.ok_or_else(|| MutateError::Invalid("link requires a path".into()))?;
+    let site = Site::linked(name, path, default_php)
+        .map_err(|e| MutateError::Invalid(format!("invalid site name: {e}")))?;
+    let name_lc = site.name().to_owned();
+    if cfg.linked.iter().any(|s| s.name() == name_lc) {
+        return Err(MutateError::AlreadyExists(format!(
+            "site already linked: {name_lc}"
+        )));
+    }
+    let docroot_key = override_key(&site);
+    if let Some(delta) = cfg.domains.parked.remove(&docroot_key) {
+        cfg.domains.linked.insert(name_lc.clone(), delta);
+    }
+    if let Some(rules) = cfg.proxy_rules.parked.remove(&docroot_key) {
+        cfg.proxy_rules.linked.insert(name_lc.clone(), rules);
+    }
+    if let Some(rules) = cfg.route_rules.parked.remove(&docroot_key) {
+        cfg.route_rules.linked.insert(name_lc.clone(), rules);
+    }
+    cfg.linked.push(site);
+    Ok(Applied {
+        summary: format!("linked {name_lc}"),
+    })
+}
+
+fn apply_unpark(cfg: &mut Config, path: &str) -> Applied {
+    let removed = cfg.parked.paths.remove(path);
+    cfg.domains
+        .parked
+        .retain(|docroot, _| !is_under_root(docroot, path));
+    cfg.proxy_rules
+        .parked
+        .retain(|docroot, _| !is_under_root(docroot, path));
+    cfg.route_rules
+        .parked
+        .retain(|docroot, _| !is_under_root(docroot, path));
+    Applied {
+        summary: if removed {
+            format!("un-parked {path}")
+        } else {
+            format!("{path} was not parked")
+        },
+    }
+}
+
+fn is_under_root(docroot: &str, root: &str) -> bool {
+    if docroot == root {
+        return true;
+    }
+    docroot
+        .strip_prefix(root)
+        .is_some_and(|rest| rest.starts_with(std::path::is_separator))
+}
+
+fn apply_unlink(cfg: &mut Config, router: &SiteRouter, name: &str) -> Result<Applied, MutateError> {
+    let name_lc = name.to_ascii_lowercase();
+    let Some(site) = cfg.linked.iter().find(|s| s.name() == name_lc) else {
+        return if router.get(&name_lc).is_some() {
+            Err(MutateError::NotFound(format!(
+                "{name_lc} is a parked site, not linked — unpark its directory instead"
+            )))
+        } else {
+            Err(not_found_site(cfg, &name_lc))
+        };
+    };
+    let docroot_key = override_key(site);
+    let reparks = parent_is_parked_root(cfg, &docroot_key);
+    cfg.linked.retain(|s| s.name() != name_lc);
+    if let Some(delta) = cfg.domains.linked.remove(&name_lc) {
+        if reparks {
+            cfg.domains.parked.insert(docroot_key.clone(), delta);
+        }
+    }
+    if let Some(rules) = cfg.proxy_rules.linked.remove(&name_lc) {
+        if reparks {
+            cfg.proxy_rules.parked.insert(docroot_key.clone(), rules);
+        }
+    }
+    if let Some(rules) = cfg.route_rules.linked.remove(&name_lc) {
+        if reparks {
+            cfg.route_rules.parked.insert(docroot_key, rules);
+        }
+    }
+    Ok(Applied {
+        summary: format!("unlinked {name_lc}"),
+    })
+}
+
+fn parent_is_parked_root(cfg: &Config, docroot: &str) -> bool {
+    std::path::Path::new(docroot)
+        .parent()
+        .and_then(std::path::Path::to_str)
+        .is_some_and(|parent| cfg.parked.paths.contains(parent))
+}
+
+fn apply_set_php(
+    cfg: &mut Config,
+    router: &SiteRouter,
+    name: &str,
+    version: PhpVersion,
+) -> Result<Applied, MutateError> {
+    let name_lc = name.to_ascii_lowercase();
+    if let Some(site) = cfg.linked.iter_mut().find(|s| s.name() == name_lc) {
+        site.set_php(version);
+        Ok(Applied {
+            summary: format!("{name_lc} now uses PHP {version}"),
+        })
+    } else if let Some(parked) = router.get(&name_lc) {
+        let key = override_key(parked);
+        cfg.overrides.entry(key).or_default().php = Some(version);
+        Ok(Applied {
+            summary: format!("{name_lc} now uses PHP {version}"),
+        })
+    } else {
+        Err(not_found_site(cfg, &name_lc))
+    }
+}
+
+fn apply_set_secure(
+    cfg: &mut Config,
+    router: &SiteRouter,
+    name: &str,
+    secure: bool,
+) -> Result<Applied, MutateError> {
+    let name_lc = name.to_ascii_lowercase();
+    if let Some(site) = cfg.linked.iter_mut().find(|s| s.name() == name_lc) {
+        site.set_secure(secure);
+        Ok(Applied {
+            summary: format!("{name_lc} secure={secure}"),
+        })
+    } else if let Some(parked) = router.get(&name_lc) {
+        let key = override_key(parked);
+        cfg.overrides.entry(key).or_default().secure = Some(secure);
+        Ok(Applied {
+            summary: format!("{name_lc} secure={secure}"),
+        })
+    } else if let Some(proxy) = cfg.proxies.iter_mut().find(|p| p.name() == name_lc) {
+        proxy.set_secure(secure);
+        Ok(Applied {
+            summary: format!("proxy {name_lc} secure={secure}"),
+        })
+    } else {
+        Err(MutateError::NotFound(format!("no site named {name_lc}")))
+    }
+}
+
+fn reject_loop_target(cfg: &Config, target: &UpstreamTarget) -> Result<(), MutateError> {
+    let host = target.host();
+    let dotted = format!(".{}", cfg.tld.as_str());
+    if host == cfg.tld.as_str() || host.ends_with(&dotted) {
+        return Err(MutateError::Invalid(format!(
+            "proxy target must not be a .{} host (routing loop)",
+            cfg.tld.as_str()
+        )));
+    }
+    Ok(())
+}
+
+fn normalize_prefix(prefix: &str) -> String {
+    let mut p = prefix.to_owned();
+    while p.len() > 1 && p.ends_with('/') {
+        p.pop();
+    }
+    p
+}
+
+fn apply_add_proxy(
+    cfg: &mut Config,
+    router: &SiteRouter,
+    name: &str,
+    url: &str,
+) -> Result<Applied, MutateError> {
+    let target = UpstreamTarget::from_url_str(url)
+        .map_err(|e| MutateError::Invalid(format!("invalid proxy target: {e}")))?;
+    reject_loop_target(cfg, &target)?;
+    let proxy = ProxySite::new(name, target).map_err(|e| MutateError::Invalid(e.to_string()))?;
+    let name_lc = proxy.name().to_owned();
+    if router.get(&name_lc).is_some() || cfg.proxies.iter().any(|p| p.name() == name_lc) {
+        return Err(MutateError::AlreadyExists(format!(
+            "a site or proxy named {name_lc} already exists"
+        )));
+    }
+    let apex = Domain::apex(&name_lc);
+    if let Some(owner) = router.domain_owner(&apex) {
+        return Err(MutateError::AlreadyExists(format!(
+            "{} already routes to {owner}",
+            apex.to_fqdn(cfg.tld.as_str())
+        )));
+    }
+    cfg.proxies.push(proxy);
+    Ok(Applied {
+        summary: format!("added proxy {name_lc} -> {url}"),
+    })
+}
+
+fn apply_remove_proxy(cfg: &mut Config, name: &str) -> Result<Applied, MutateError> {
+    let name_lc = name.to_ascii_lowercase();
+    let before = cfg.proxies.len();
+    cfg.proxies.retain(|p| p.name() != name_lc);
+    if cfg.proxies.len() == before {
+        return Err(MutateError::NotFound(format!("no proxy named {name_lc}")));
+    }
+    cfg.domains.proxy.remove(&name_lc);
+    Ok(Applied {
+        summary: format!("removed proxy {name_lc}"),
+    })
+}
+
+fn site_rule_key(router: &SiteRouter, name_lc: &str) -> Option<(bool, String)> {
+    let site = router.get(name_lc)?;
+    match site.kind() {
+        SiteKind::Linked => Some((true, name_lc.to_owned())),
+        SiteKind::Parked => Some((false, override_key(site))),
+    }
+}
+
+fn apply_add_proxy_rule(
+    cfg: &mut Config,
+    router: &SiteRouter,
+    site: &str,
+    prefix: &str,
+    url: &str,
+) -> Result<Applied, MutateError> {
+    let name_lc = site.to_ascii_lowercase();
+    let target = UpstreamTarget::from_url_str(url)
+        .map_err(|e| MutateError::Invalid(format!("invalid proxy target: {e}")))?;
+    reject_loop_target(cfg, &target)?;
+    let rule = ProxyRule::new(prefix, target)
+        .map_err(|e| MutateError::Invalid(format!("invalid rule prefix: {e}")))?;
+    let (linked, key) =
+        site_rule_key(router, &name_lc).ok_or_else(|| not_found_site(cfg, &name_lc))?;
+    let map = if linked {
+        &mut cfg.proxy_rules.linked
+    } else {
+        &mut cfg.proxy_rules.parked
+    };
+    let rules = map.entry(key).or_default();
+    if rules.iter().any(|r| r.prefix() == rule.prefix()) {
+        return Err(MutateError::AlreadyExists(format!(
+            "site {name_lc} already has a proxy rule for {}",
+            rule.prefix()
+        )));
+    }
+    let summary = format!("added proxy rule {name_lc}{} -> {url}", rule.prefix());
+    rules.push(rule);
+    Ok(Applied { summary })
+}
+
+fn apply_remove_proxy_rule(
+    cfg: &mut Config,
+    router: &SiteRouter,
+    site: &str,
+    prefix: &str,
+) -> Result<Applied, MutateError> {
+    let name_lc = site.to_ascii_lowercase();
+    let wanted = normalize_prefix(prefix);
+    let (linked, key) =
+        site_rule_key(router, &name_lc).ok_or_else(|| not_found_site(cfg, &name_lc))?;
+    let map = if linked {
+        &mut cfg.proxy_rules.linked
+    } else {
+        &mut cfg.proxy_rules.parked
+    };
+    let Some(rules) = map.get_mut(&key) else {
+        return Err(MutateError::NotFound(format!(
+            "site {name_lc} has no proxy rule for {wanted}"
+        )));
+    };
+    let before = rules.len();
+    rules.retain(|r| r.prefix() != wanted);
+    if rules.len() == before {
+        return Err(MutateError::NotFound(format!(
+            "site {name_lc} has no proxy rule for {wanted}"
+        )));
+    }
+    if rules.is_empty() {
+        map.remove(&key);
+    }
+    Ok(Applied {
+        summary: format!("removed proxy rule {name_lc}{wanted}"),
+    })
+}
+
+fn apply_add_route_rule(
+    cfg: &mut Config,
+    router: &SiteRouter,
+    site: &str,
+    prefix: &str,
+    target: &str,
+) -> Result<Applied, MutateError> {
+    let name_lc = site.to_ascii_lowercase();
+    let rule = RouteRule::new(prefix, target)
+        .map_err(|e| MutateError::Invalid(format!("invalid routing rule: {e}")))?;
+    let (linked, key) =
+        site_rule_key(router, &name_lc).ok_or_else(|| not_found_site(cfg, &name_lc))?;
+    let map = if linked {
+        &mut cfg.route_rules.linked
+    } else {
+        &mut cfg.route_rules.parked
+    };
+    let rules = map.entry(key).or_default();
+    if rules.iter().any(|r| r.prefix() == rule.prefix()) {
+        return Err(MutateError::AlreadyExists(format!(
+            "site {name_lc} already has a routing rule for {}",
+            rule.prefix()
+        )));
+    }
+    let summary = format!("added route {name_lc}{} -> {target}", rule.prefix());
+    rules.push(rule);
+    Ok(Applied { summary })
+}
+
+fn apply_remove_route_rule(
+    cfg: &mut Config,
+    router: &SiteRouter,
+    site: &str,
+    prefix: &str,
+) -> Result<Applied, MutateError> {
+    let name_lc = site.to_ascii_lowercase();
+    let wanted = normalize_prefix(prefix);
+    let (linked, key) =
+        site_rule_key(router, &name_lc).ok_or_else(|| not_found_site(cfg, &name_lc))?;
+    let map = if linked {
+        &mut cfg.route_rules.linked
+    } else {
+        &mut cfg.route_rules.parked
+    };
+    let Some(rules) = map.get_mut(&key) else {
+        return Err(MutateError::NotFound(format!(
+            "site {name_lc} has no routing rule for {wanted}"
+        )));
+    };
+    let before = rules.len();
+    rules.retain(|r| r.prefix() != wanted);
+    if rules.len() == before {
+        return Err(MutateError::NotFound(format!(
+            "site {name_lc} has no routing rule for {wanted}"
+        )));
+    }
+    if rules.is_empty() {
+        map.remove(&key);
+    }
+    Ok(Applied {
+        summary: format!("removed route {name_lc}{wanted}"),
+    })
+}
+
+fn apply_set_wordpress_auto_login(
+    cfg: &mut Config,
+    router: &SiteRouter,
+    name: &str,
+    enabled: bool,
+    user: Option<String>,
+) -> Result<Applied, MutateError> {
+    let name_lc = name.to_ascii_lowercase();
+    if let Some(site) = cfg.linked.iter_mut().find(|s| s.name() == name_lc) {
+        site.set_wp_auto_login(enabled);
+        site.set_wp_auto_login_user(user);
+        Ok(Applied {
+            summary: format!("{name_lc} wp_auto_login={enabled}"),
+        })
+    } else if let Some(parked) = router.get(&name_lc) {
+        let key = override_key(parked);
+        let ov = cfg.overrides.entry(key).or_default();
+        ov.wp_auto_login = Some(enabled);
+        ov.wp_auto_login_user = user;
+        Ok(Applied {
+            summary: format!("{name_lc} wp_auto_login={enabled}"),
+        })
+    } else {
+        Err(not_found_site(cfg, &name_lc))
+    }
+}
+
+fn apply_set_front_controller(
+    cfg: &mut Config,
+    router: &SiteRouter,
+    name: &str,
+    enabled: bool,
+) -> Result<Applied, MutateError> {
+    let name_lc = name.to_ascii_lowercase();
+    if let Some(site) = cfg.linked.iter_mut().find(|s| s.name() == name_lc) {
+        site.set_front_controller(Some(enabled));
+        Ok(Applied {
+            summary: format!("{name_lc} front_controller={enabled}"),
+        })
+    } else if let Some(parked) = router.get(&name_lc) {
+        let key = override_key(parked);
+        cfg.overrides.entry(key).or_default().front_controller = Some(enabled);
+        Ok(Applied {
+            summary: format!("{name_lc} front_controller={enabled}"),
+        })
+    } else {
+        Err(not_found_site(cfg, &name_lc))
+    }
+}
+
+enum DomainTarget {
+    Linked(String),
+    Parked(String),
+    Proxy(String),
+}
+
+fn resolve_domain_target(
+    cfg: &Config,
+    router: &SiteRouter,
+    name_lc: &str,
+) -> Result<DomainTarget, MutateError> {
+    if cfg.linked.iter().any(|s| s.name() == name_lc) {
+        Ok(DomainTarget::Linked(name_lc.to_owned()))
+    } else if let Some(parked) = router.get(name_lc) {
+        Ok(DomainTarget::Parked(override_key(parked)))
+    } else if cfg.proxies.iter().any(|p| p.name() == name_lc) {
+        Ok(DomainTarget::Proxy(name_lc.to_owned()))
+    } else {
+        Err(MutateError::NotFound(format!("no site named {name_lc}")))
+    }
+}
+
+fn delta_mut<'a>(cfg: &'a mut Config, target: &DomainTarget) -> &'a mut DomainDelta {
+    match target {
+        DomainTarget::Linked(name) => cfg.domains.linked.entry(name.clone()).or_default(),
+        DomainTarget::Parked(key) => cfg.domains.parked.entry(key.clone()).or_default(),
+        DomainTarget::Proxy(name) => cfg.domains.proxy.entry(name.clone()).or_default(),
+    }
+}
+
+fn prune_delta(cfg: &mut Config, target: &DomainTarget) {
+    match target {
+        DomainTarget::Linked(name) => {
+            if cfg
+                .domains
+                .linked
+                .get(name)
+                .is_some_and(DomainDelta::is_empty)
+            {
+                cfg.domains.linked.remove(name);
+            }
+        }
+        DomainTarget::Parked(key) => {
+            if cfg
+                .domains
+                .parked
+                .get(key)
+                .is_some_and(DomainDelta::is_empty)
+            {
+                cfg.domains.parked.remove(key);
+            }
+        }
+        DomainTarget::Proxy(name) => {
+            if cfg
+                .domains
+                .proxy
+                .get(name)
+                .is_some_and(DomainDelta::is_empty)
+            {
+                cfg.domains.proxy.remove(name);
+            }
+        }
+    }
+}
+
+fn parse_domain(cfg: &Config, domain: &str) -> Result<Domain, MutateError> {
+    Domain::parse(domain, cfg.tld.as_str())
+        .map_err(|e| MutateError::Invalid(format!("invalid domain: {e}")))
+}
+
+fn reject_if_claimed_elsewhere(
+    router: &SiteRouter,
+    name_lc: &str,
+    dom: &Domain,
+    tld: &str,
+) -> Result<(), MutateError> {
+    if let Some(owner) = router.domain_owner(dom) {
+        if owner != name_lc {
+            return Err(MutateError::AlreadyExists(format!(
+                "{} already routes to {owner}",
+                dom.to_fqdn(tld)
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn exact_count(name_lc: &str, added: &[Domain], suppressed: &[Domain]) -> usize {
+    let apex = Domain::apex(name_lc);
+    let has_apex = usize::from(!suppressed.contains(&apex));
+    has_apex + added.iter().filter(|d| !d.is_wildcard()).count()
+}
+
+fn apply_add_domain(
+    cfg: &mut Config,
+    router: &SiteRouter,
+    name: &str,
+    domain: &str,
+) -> Result<Applied, MutateError> {
+    let name_lc = name.to_ascii_lowercase();
+    let target = resolve_domain_target(cfg, router, &name_lc)?;
+    let dom = parse_domain(cfg, domain)?;
+    let tld = cfg.tld.as_str().to_owned();
+    reject_if_claimed_elsewhere(router, &name_lc, &dom, &tld)?;
+
+    let apex = Domain::apex(&name_lc);
+    let fqdn = dom.to_fqdn(&tld);
+    let delta = delta_mut(cfg, &target);
+    if dom == apex {
+        delta.suppressed.retain(|d| d != &apex);
+    } else if !delta.added.contains(&dom) {
+        delta.added.push(dom);
+    }
+    prune_delta(cfg, &target);
+    Ok(Applied {
+        summary: format!("added {fqdn} to {name_lc}"),
+    })
+}
+
+fn apply_remove_domain(
+    cfg: &mut Config,
+    router: &SiteRouter,
+    name: &str,
+    domain: &str,
+) -> Result<Applied, MutateError> {
+    let name_lc = name.to_ascii_lowercase();
+    let target = resolve_domain_target(cfg, router, &name_lc)?;
+    let dom = parse_domain(cfg, domain)?;
+    let tld = cfg.tld.as_str().to_owned();
+    let apex = Domain::apex(&name_lc);
+    let fqdn = dom.to_fqdn(&tld);
+
+    let delta = delta_mut(cfg, &target);
+    let mut added = delta.added.clone();
+    let mut suppressed = delta.suppressed.clone();
+    if added.contains(&dom) {
+        added.retain(|d| d != &dom);
+    } else if dom == apex {
+        if !suppressed.contains(&apex) {
+            suppressed.push(apex.clone());
+        }
+    } else {
+        return Err(MutateError::Invalid(format!(
+            "{fqdn} is not a domain of {name_lc}"
+        )));
+    }
+    if exact_count(&name_lc, &added, &suppressed) == 0 {
+        return Err(MutateError::Invalid(format!(
+            "{name_lc} must keep at least one exact domain"
+        )));
+    }
+
+    delta.added = added;
+    delta.suppressed = suppressed;
+    if delta.primary.as_ref() == Some(&dom) {
+        delta.primary = None;
+    }
+    prune_delta(cfg, &target);
+    Ok(Applied {
+        summary: format!("removed {fqdn} from {name_lc}"),
+    })
+}
+
+fn apply_set_primary_domain(
+    cfg: &mut Config,
+    router: &SiteRouter,
+    name: &str,
+    domain: &str,
+) -> Result<Applied, MutateError> {
+    let name_lc = name.to_ascii_lowercase();
+    let target = resolve_domain_target(cfg, router, &name_lc)?;
+    let dom = parse_domain(cfg, domain)?;
+    if dom.is_wildcard() {
+        return Err(MutateError::Invalid(
+            "a primary domain must be exact, not a wildcard".into(),
+        ));
+    }
+    let tld = cfg.tld.as_str().to_owned();
+    reject_if_claimed_elsewhere(router, &name_lc, &dom, &tld)?;
+
+    let apex = Domain::apex(&name_lc);
+    let fqdn = dom.to_fqdn(&tld);
+    let delta = delta_mut(cfg, &target);
+    if dom == apex {
+        delta.suppressed.retain(|d| d != &apex);
+        delta.primary = None;
+    } else {
+        if !delta.added.contains(&dom) {
+            delta.added.push(dom.clone());
+        }
+        delta.primary = Some(dom);
+    }
+    prune_delta(cfg, &target);
+    Ok(Applied {
+        summary: format!("{name_lc} primary domain is {fqdn}"),
+    })
+}
+
+fn apply_reset_domains(
+    cfg: &mut Config,
+    router: &SiteRouter,
+    name: &str,
+) -> Result<Applied, MutateError> {
+    let name_lc = name.to_ascii_lowercase();
+    let target = resolve_domain_target(cfg, router, &name_lc)?;
+    match target {
+        DomainTarget::Linked(n) => {
+            cfg.domains.linked.remove(&n);
+        }
+        DomainTarget::Parked(k) => {
+            cfg.domains.parked.remove(&k);
+        }
+        DomainTarget::Proxy(n) => {
+            cfg.domains.proxy.remove(&n);
+        }
+    }
+    Ok(Applied {
+        summary: format!("{name_lc} domains reset to default"),
+    })
+}
+
+fn apply_create_group(cfg: &mut Config, name: &str) -> Result<Applied, MutateError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(MutateError::Invalid("group name must not be empty".into()));
+    }
+    if name.eq_ignore_ascii_case(kaarrot_config::RESERVED_GROUP_NAME) {
+        return Err(MutateError::Invalid(format!(
+            "\"{}\" is a reserved group name",
+            kaarrot_config::RESERVED_GROUP_NAME
+        )));
+    }
+    if cfg
+        .groups
+        .order
+        .iter()
+        .any(|g| g.eq_ignore_ascii_case(name))
+    {
+        return Err(MutateError::AlreadyExists(format!(
+            "group already exists: {name}"
+        )));
+    }
+    cfg.groups.order.push(name.to_owned());
+    Ok(Applied {
+        summary: format!("created group {name}"),
+    })
+}
+
+fn apply_delete_group(cfg: &mut Config, name: &str) -> Applied {
+    let existed = cfg
+        .groups
+        .order
+        .iter()
+        .any(|g| g.eq_ignore_ascii_case(name));
+    cfg.groups.order.retain(|g| !g.eq_ignore_ascii_case(name));
+    cfg.groups
+        .members
+        .retain(|_, g| !g.eq_ignore_ascii_case(name));
+    Applied {
+        summary: if existed {
+            format!("deleted group {name}")
+        } else {
+            format!("{name} was not a group")
+        },
+    }
+}
+
+fn apply_set_group_order(cfg: &mut Config, order: &[String]) -> Result<Applied, MutateError> {
+    let mut want: Vec<&str> = order.iter().map(String::as_str).collect();
+    let mut have: Vec<&str> = cfg.groups.order.iter().map(String::as_str).collect();
+    want.sort_unstable();
+    have.sort_unstable();
+    if want != have {
+        return Err(MutateError::Invalid(
+            "group order must be a permutation of the existing groups".into(),
+        ));
+    }
+    cfg.groups.order = order.to_vec();
+    Ok(Applied {
+        summary: "reordered groups".into(),
+    })
+}
+
+fn apply_set_site_group(
+    cfg: &mut Config,
+    site: &str,
+    group: Option<&str>,
+) -> Result<Applied, MutateError> {
+    let site_lc = site.to_ascii_lowercase();
+    if let Some(g) = group {
+        let canonical = match cfg
+            .groups
+            .order
+            .iter()
+            .find(|existing| existing.eq_ignore_ascii_case(g))
+        {
+            Some(c) => c.clone(),
+            None => return Err(MutateError::NotFound(format!("no group named {g}"))),
+        };
+        cfg.groups
+            .members
+            .insert(site_lc.clone(), canonical.clone());
+        Ok(Applied {
+            summary: format!("{site_lc} added to {canonical}"),
+        })
+    } else {
+        cfg.groups.members.remove(&site_lc);
+        Ok(Applied {
+            summary: format!("{site_lc} ungrouped"),
+        })
+    }
+}
+
+fn apply_rename_group(cfg: &mut Config, from: &str, to: &str) -> Result<Applied, MutateError> {
+    let to = to.trim();
+    if to.is_empty() {
+        return Err(MutateError::Invalid("group name must not be empty".into()));
+    }
+    if to.eq_ignore_ascii_case(kaarrot_config::RESERVED_GROUP_NAME) {
+        return Err(MutateError::Invalid(format!(
+            "\"{}\" is a reserved group name",
+            kaarrot_config::RESERVED_GROUP_NAME
+        )));
+    }
+    let idx = cfg
+        .groups
+        .order
+        .iter()
+        .position(|g| g.eq_ignore_ascii_case(from))
+        .ok_or_else(|| MutateError::NotFound(format!("no group named {from}")))?;
+    if cfg
+        .groups
+        .order
+        .iter()
+        .enumerate()
+        .any(|(i, g)| i != idx && g.eq_ignore_ascii_case(to))
+    {
+        return Err(MutateError::AlreadyExists(format!(
+            "group already exists: {to}"
+        )));
+    }
+    let Some(slot) = cfg.groups.order.get_mut(idx) else {
+        return Err(MutateError::NotFound(format!("no group named {from}")));
+    };
+    to.clone_into(slot);
+    for g in cfg.groups.members.values_mut() {
+        if g.eq_ignore_ascii_case(from) {
+            to.clone_into(g);
+        }
+    }
+    Ok(Applied {
+        summary: format!("renamed group {from} to {to}"),
+    })
+}
+
+#[must_use]
+pub fn error_code(e: &MutateError) -> ErrorCode {
+    match e {
+        MutateError::NotFound(_) => ErrorCode::NotFound,
+        MutateError::AlreadyExists(_) => ErrorCode::AlreadyExists,
+        MutateError::Invalid(_) => ErrorCode::InvalidPath,
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use kaarrot_core::domain::{RouterConfig, Tld};
+
+    fn v(major: u8, minor: u8) -> PhpVersion {
+        PhpVersion::new(major, minor)
+    }
+
+    fn empty_router() -> SiteRouter {
+        SiteRouter::new(RouterConfig::with_tld(Tld::new("test").unwrap()))
+    }
+
+    fn router_with_parked(name: &str, root: &str) -> SiteRouter {
+        let mut r = empty_router();
+        r.insert(Site::parked(name, root, v(8, 3)).unwrap())
+            .unwrap();
+        r
+    }
+
+    #[test]
+    fn add_proxy_registers_rejects_dup_and_loops() {
+        let mut cfg = Config::default();
+        let r = empty_router();
+        apply(
+            &mut cfg,
+            &r,
+            &Request::AddProxy {
+                name: "Reverb".into(),
+                url: "http://localhost:3000".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert_eq!(cfg.proxies.len(), 1);
+        assert_eq!(cfg.proxies[0].name(), "reverb");
+
+        let dup = apply(
+            &mut cfg,
+            &r,
+            &Request::AddProxy {
+                name: "reverb".into(),
+                url: "http://localhost:3001".into(),
+            },
+            None,
+            v(8, 3),
+        );
+        assert!(matches!(dup, Err(MutateError::AlreadyExists(_))));
+
+        let tld_loop = apply(
+            &mut cfg,
+            &r,
+            &Request::AddProxy {
+                name: "x".into(),
+                url: "http://foo.test".into(),
+            },
+            None,
+            v(8, 3),
+        );
+        assert!(matches!(tld_loop, Err(MutateError::Invalid(_))));
+    }
+
+    #[test]
+    fn add_proxy_rejects_site_name_collision() {
+        let mut cfg = Config::default();
+        let r = router_with_parked("blog", "/srv/blog");
+        let res = apply(
+            &mut cfg,
+            &r,
+            &Request::AddProxy {
+                name: "blog".into(),
+                url: "http://localhost:3000".into(),
+            },
+            None,
+            v(8, 3),
+        );
+        assert!(matches!(res, Err(MutateError::AlreadyExists(_))));
+    }
+
+    #[test]
+    fn remove_proxy_reports_not_found() {
+        let mut cfg = Config::default();
+        let r = empty_router();
+        assert!(matches!(
+            apply(
+                &mut cfg,
+                &r,
+                &Request::RemoveProxy {
+                    name: "nope".into()
+                },
+                None,
+                v(8, 3),
+            ),
+            Err(MutateError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn add_and_remove_parked_proxy_rule_prunes_key() {
+        let mut cfg = Config::default();
+        let r = router_with_parked("blog", "/srv/blog");
+        apply(
+            &mut cfg,
+            &r,
+            &Request::AddProxyRule {
+                site: "blog".into(),
+                prefix: "/ws".into(),
+                url: "http://127.0.0.1:3000".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert_eq!(cfg.proxy_rules.parked.get("/srv/blog").unwrap().len(), 1);
+
+        let dup = apply(
+            &mut cfg,
+            &r,
+            &Request::AddProxyRule {
+                site: "blog".into(),
+                prefix: "/ws/".into(),
+                url: "http://127.0.0.1:3001".into(),
+            },
+            None,
+            v(8, 3),
+        );
+        assert!(matches!(dup, Err(MutateError::AlreadyExists(_))));
+
+        apply(
+            &mut cfg,
+            &r,
+            &Request::RemoveProxyRule {
+                site: "blog".into(),
+                prefix: "/ws".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(!cfg.proxy_rules.parked.contains_key("/srv/blog"));
+
+        let unknown = apply(
+            &mut cfg,
+            &r,
+            &Request::AddProxyRule {
+                site: "nope".into(),
+                prefix: "/x".into(),
+                url: "http://127.0.0.1:3000".into(),
+            },
+            None,
+            v(8, 3),
+        );
+        assert!(matches!(unknown, Err(MutateError::NotFound(_))));
+    }
+
+    #[test]
+    fn link_and_unlink_migrate_proxy_rules() {
+        let mut cfg = Config::default();
+        cfg.parked.paths.insert("/srv".to_string());
+        let rule = kaarrot_core::domain::ProxyRule::new(
+            "/ws",
+            kaarrot_core::domain::UpstreamTarget::from_url_str("http://127.0.0.1:3000").unwrap(),
+        )
+        .unwrap();
+        cfg.proxy_rules
+            .parked
+            .insert("/srv/app".to_string(), vec![rule]);
+
+        apply(
+            &mut cfg,
+            &empty_router(),
+            &Request::Link {
+                name: "app".into(),
+                path: PathBuf::from("/ignored"),
+            },
+            Some(PathBuf::from("/srv/app")),
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.proxy_rules.parked.is_empty());
+        assert_eq!(cfg.proxy_rules.linked.get("app").unwrap().len(), 1);
+
+        let mut router = empty_router();
+        router
+            .insert(Site::linked("app", "/srv/app", v(8, 3)).unwrap())
+            .unwrap();
+        apply(
+            &mut cfg,
+            &router,
+            &Request::Unlink { name: "app".into() },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.proxy_rules.linked.is_empty());
+        assert_eq!(cfg.proxy_rules.parked.get("/srv/app").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unpark_drops_proxy_rules_under_root() {
+        let mut cfg = Config::default();
+        let rule = kaarrot_core::domain::ProxyRule::new(
+            "/ws",
+            kaarrot_core::domain::UpstreamTarget::from_url_str("http://127.0.0.1:3000").unwrap(),
+        )
+        .unwrap();
+        cfg.parked.paths.insert("/srv".to_string());
+        cfg.proxy_rules
+            .parked
+            .insert("/srv/app".to_string(), vec![rule]);
+        apply(
+            &mut cfg,
+            &empty_router(),
+            &Request::Unpark {
+                path: "/srv".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.proxy_rules.parked.is_empty());
+    }
+
+    #[test]
+    fn route_rule_add_and_remove_on_a_linked_site() {
+        let mut cfg = Config::default();
+        let mut router = empty_router();
+        router
+            .insert(Site::linked("portal", "/srv/portal", v(8, 3)).unwrap())
+            .unwrap();
+
+        apply(
+            &mut cfg,
+            &router,
+            &Request::AddRouteRule {
+                site: "Portal".into(),
+                prefix: "/api/".into(),
+                target: "api/index.php".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        let rules = cfg.route_rules.linked.get("portal").unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].prefix(), "/api");
+        assert_eq!(rules[0].target(), "api/index.php");
+
+        apply(
+            &mut cfg,
+            &router,
+            &Request::RemoveRouteRule {
+                site: "portal".into(),
+                prefix: "/api/".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(
+            cfg.route_rules.linked.is_empty(),
+            "removing the last rule must prune the site's entry"
+        );
+    }
+
+    #[test]
+    fn route_rule_add_and_remove_on_a_parked_site() {
+        let mut cfg = Config::default();
+        let mut router = empty_router();
+        router
+            .insert(Site::parked("blog", "/srv/blog", v(8, 3)).unwrap())
+            .unwrap();
+
+        apply(
+            &mut cfg,
+            &router,
+            &Request::AddRouteRule {
+                site: "blog".into(),
+                prefix: "/".into(),
+                target: "index.html".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert_eq!(cfg.route_rules.parked.get("/srv/blog").unwrap().len(), 1);
+
+        apply(
+            &mut cfg,
+            &router,
+            &Request::RemoveRouteRule {
+                site: "blog".into(),
+                prefix: "/".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.route_rules.parked.is_empty());
+    }
+
+    #[test]
+    fn route_rule_rejects_duplicate_unknown_site_and_bad_input() {
+        let mut cfg = Config::default();
+        let mut router = empty_router();
+        router
+            .insert(Site::linked("portal", "/srv/portal", v(8, 3)).unwrap())
+            .unwrap();
+        let add = |cfg: &mut Config, prefix: &str, target: &str, site: &str| {
+            apply(
+                cfg,
+                &router,
+                &Request::AddRouteRule {
+                    site: site.into(),
+                    prefix: prefix.into(),
+                    target: target.into(),
+                },
+                None,
+                v(8, 3),
+            )
+        };
+
+        add(&mut cfg, "/api", "api/index.php", "portal").unwrap();
+        assert!(matches!(
+            add(&mut cfg, "/api/", "other/index.php", "portal"),
+            Err(MutateError::AlreadyExists(_))
+        ));
+        assert!(matches!(
+            add(&mut cfg, "/api", "api/index.php", "ghost"),
+            Err(MutateError::NotFound(_))
+        ));
+        assert!(matches!(
+            add(&mut cfg, "api", "api/index.php", "portal"),
+            Err(MutateError::Invalid(_))
+        ));
+        assert!(matches!(
+            add(&mut cfg, "/x", "../escape.php", "portal"),
+            Err(MutateError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn removing_an_absent_route_rule_is_not_found() {
+        let mut cfg = Config::default();
+        let mut router = empty_router();
+        router
+            .insert(Site::linked("portal", "/srv/portal", v(8, 3)).unwrap())
+            .unwrap();
+        assert!(matches!(
+            apply(
+                &mut cfg,
+                &router,
+                &Request::RemoveRouteRule {
+                    site: "portal".into(),
+                    prefix: "/api".into(),
+                },
+                None,
+                v(8, 3),
+            ),
+            Err(MutateError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn link_and_unlink_migrate_route_rules() {
+        let mut cfg = Config::default();
+        cfg.parked.paths.insert("/srv".to_string());
+        let rule = kaarrot_core::domain::RouteRule::new("/api", "api/index.php").unwrap();
+        cfg.route_rules
+            .parked
+            .insert("/srv/app".to_string(), vec![rule]);
+
+        apply(
+            &mut cfg,
+            &empty_router(),
+            &Request::Link {
+                name: "app".into(),
+                path: PathBuf::from("/ignored"),
+            },
+            Some(PathBuf::from("/srv/app")),
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.route_rules.parked.is_empty());
+        assert_eq!(cfg.route_rules.linked.get("app").unwrap().len(), 1);
+
+        let mut router = empty_router();
+        router
+            .insert(Site::linked("app", "/srv/app", v(8, 3)).unwrap())
+            .unwrap();
+        apply(
+            &mut cfg,
+            &router,
+            &Request::Unlink { name: "app".into() },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.route_rules.linked.is_empty());
+        assert_eq!(cfg.route_rules.parked.get("/srv/app").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unpark_drops_route_rules_under_root() {
+        let mut cfg = Config::default();
+        let rule = kaarrot_core::domain::RouteRule::new("/api", "api/index.php").unwrap();
+        cfg.parked.paths.insert("/srv".to_string());
+        cfg.route_rules
+            .parked
+            .insert("/srv/app".to_string(), vec![rule]);
+        apply(
+            &mut cfg,
+            &empty_router(),
+            &Request::Unpark {
+                path: "/srv".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.route_rules.parked.is_empty());
+    }
+
+    #[test]
+    fn secure_toggles_whole_host_proxy() {
+        let mut cfg = Config::default();
+        let r = empty_router();
+        apply(
+            &mut cfg,
+            &r,
+            &Request::AddProxy {
+                name: "reverb".into(),
+                url: "http://localhost:3000".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        apply(
+            &mut cfg,
+            &r,
+            &Request::SetSecure {
+                name: "reverb".into(),
+                secure: true,
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.proxies[0].secure());
+    }
+
+    #[test]
+    fn park_adds_path_and_is_idempotent() {
+        let mut cfg = Config::default();
+        let r = empty_router();
+        let req = Request::Park {
+            path: PathBuf::from("/ignored"),
+        };
+        let a = apply(
+            &mut cfg,
+            &r,
+            &req,
+            Some(PathBuf::from("/srv/sites")),
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(a.summary.starts_with("parked"));
+        assert!(cfg.parked.paths.contains("/srv/sites"));
+        let a2 = apply(
+            &mut cfg,
+            &r,
+            &req,
+            Some(PathBuf::from("/srv/sites")),
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(a2.summary.starts_with("already parked"));
+        assert_eq!(cfg.parked.paths.len(), 1);
+    }
+
+    #[test]
+    fn unpark_removes_path_and_is_idempotent() {
+        let mut cfg = Config::default();
+        let r = empty_router();
+        cfg.parked.paths.insert("/srv/sites".to_string());
+        cfg.parked.paths.insert("/srv/other".to_string());
+
+        let a = apply(
+            &mut cfg,
+            &r,
+            &Request::Unpark {
+                path: "/srv/sites".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(a.summary.starts_with("un-parked"));
+        assert!(!cfg.parked.paths.contains("/srv/sites"));
+        assert!(cfg.parked.paths.contains("/srv/other"));
+
+        let a2 = apply(
+            &mut cfg,
+            &r,
+            &Request::Unpark {
+                path: "/srv/sites".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(a2.summary.contains("was not parked"));
+        assert_eq!(cfg.parked.paths.len(), 1);
+    }
+
+    #[test]
+    fn link_adds_then_rejects_duplicate() {
+        let mut cfg = Config::default();
+        let r = empty_router();
+        let req = Request::Link {
+            name: "foo".into(),
+            path: PathBuf::from("/ignored"),
+        };
+        apply(&mut cfg, &r, &req, Some(PathBuf::from("/srv/foo")), v(8, 3)).unwrap();
+        assert_eq!(cfg.linked.len(), 1);
+        assert_eq!(cfg.linked[0].name(), "foo");
+        assert_eq!(cfg.linked[0].document_root(), Path::new("/srv/foo"));
+        match apply(&mut cfg, &r, &req, Some(PathBuf::from("/srv/foo")), v(8, 3)) {
+            Err(MutateError::AlreadyExists(_)) => {}
+            other => panic!("expected AlreadyExists, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn link_rejects_bad_name() {
+        let mut cfg = Config::default();
+        let r = empty_router();
+        let req = Request::Link {
+            name: "bad name".into(),
+            path: PathBuf::from("/ignored"),
+        };
+        match apply(&mut cfg, &r, &req, Some(PathBuf::from("/srv/x")), v(8, 3)) {
+            Err(MutateError::Invalid(_)) => {}
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unlink_linked_removes_it() {
+        let mut cfg = Config::default();
+        let r = empty_router();
+        cfg.linked
+            .push(Site::linked("foo", "/srv/foo", v(8, 3)).unwrap());
+        let a = apply(
+            &mut cfg,
+            &r,
+            &Request::Unlink { name: "foo".into() },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(a.summary.contains("unlinked"));
+        assert!(cfg.linked.is_empty());
+    }
+
+    #[test]
+    fn unlink_parked_is_not_found_with_hint() {
+        let mut cfg = Config::default();
+        let r = router_with_parked("blog", "/srv/blog");
+        match apply(
+            &mut cfg,
+            &r,
+            &Request::Unlink {
+                name: "blog".into(),
+            },
+            None,
+            v(8, 3),
+        ) {
+            Err(MutateError::NotFound(msg)) => assert!(msg.contains("parked")),
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unlink_unknown_is_not_found() {
+        let mut cfg = Config::default();
+        let r = empty_router();
+        match apply(
+            &mut cfg,
+            &r,
+            &Request::Unlink {
+                name: "nope".into(),
+            },
+            None,
+            v(8, 3),
+        ) {
+            Err(MutateError::NotFound(_)) => {}
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn setphp_updates_linked_in_place() {
+        let mut cfg = Config::default();
+        let r = empty_router();
+        cfg.linked
+            .push(Site::linked("foo", "/srv/foo", v(8, 3)).unwrap());
+        apply(
+            &mut cfg,
+            &r,
+            &Request::SetPhp {
+                name: "foo".into(),
+                version: v(8, 4),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert_eq!(cfg.linked.len(), 1);
+        assert_eq!(cfg.linked[0].php(), v(8, 4));
+    }
+
+    #[test]
+    fn setphp_records_override_keeping_parked() {
+        let mut cfg = Config::default();
+        let r = router_with_parked("blog", "/srv/blog");
+        let a = apply(
+            &mut cfg,
+            &r,
+            &Request::SetPhp {
+                name: "blog".into(),
+                version: v(8, 4),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(!a.summary.contains("linked"));
+        assert!(cfg.linked.is_empty());
+        let ov = cfg.overrides.get("/srv/blog").expect("override stored");
+        assert_eq!(ov.php, Some(v(8, 4)));
+        assert_eq!(ov.secure, None);
+    }
+
+    #[test]
+    fn upsert_merges_php_and_secure() {
+        let mut cfg = Config::default();
+        let r = router_with_parked("blog", "/srv/blog");
+        apply(
+            &mut cfg,
+            &r,
+            &Request::SetPhp {
+                name: "blog".into(),
+                version: v(8, 4),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        apply(
+            &mut cfg,
+            &r,
+            &Request::SetSecure {
+                name: "blog".into(),
+                secure: true,
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert_eq!(cfg.overrides.len(), 1);
+        let ov = cfg.overrides.get("/srv/blog").unwrap();
+        assert_eq!(ov.php, Some(v(8, 4)));
+        assert_eq!(ov.secure, Some(true));
+    }
+
+    #[test]
+    fn setphp_unknown_is_not_found() {
+        let mut cfg = Config::default();
+        let r = empty_router();
+        match apply(
+            &mut cfg,
+            &r,
+            &Request::SetPhp {
+                name: "ghost".into(),
+                version: v(8, 4),
+            },
+            None,
+            v(8, 3),
+        ) {
+            Err(MutateError::NotFound(_)) => {}
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn setsecure_updates_linked_in_place() {
+        let mut cfg = Config::default();
+        let r = empty_router();
+        cfg.linked
+            .push(Site::linked("foo", "/srv/foo", v(8, 3)).unwrap());
+        apply(
+            &mut cfg,
+            &r,
+            &Request::SetSecure {
+                name: "foo".into(),
+                secure: true,
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert_eq!(cfg.linked.len(), 1);
+        assert!(cfg.linked[0].secure());
+
+        apply(
+            &mut cfg,
+            &r,
+            &Request::SetSecure {
+                name: "foo".into(),
+                secure: false,
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert_eq!(cfg.linked.len(), 1);
+        assert!(!cfg.linked[0].secure());
+    }
+
+    #[test]
+    fn setsecure_records_override_keeping_parked() {
+        let mut cfg = Config::default();
+        let r = router_with_parked("blog", "/srv/blog");
+        let a = apply(
+            &mut cfg,
+            &r,
+            &Request::SetSecure {
+                name: "blog".into(),
+                secure: true,
+            },
+            None,
+            v(8, 4),
+        )
+        .unwrap();
+        assert!(!a.summary.contains("linked"));
+        assert!(cfg.linked.is_empty());
+        let ov = cfg.overrides.get("/srv/blog").expect("override stored");
+        assert_eq!(ov.secure, Some(true));
+        assert_eq!(ov.php, None);
+    }
+
+    #[test]
+    fn setsecure_false_is_stored_verbatim() {
+        let mut cfg = Config::default();
+        let r = router_with_parked("blog", "/srv/blog");
+        apply(
+            &mut cfg,
+            &r,
+            &Request::SetSecure {
+                name: "blog".into(),
+                secure: false,
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert_eq!(cfg.overrides.get("/srv/blog").unwrap().secure, Some(false));
+    }
+
+    #[test]
+    fn setsecure_unknown_is_not_found() {
+        let mut cfg = Config::default();
+        let r = empty_router();
+        match apply(
+            &mut cfg,
+            &r,
+            &Request::SetSecure {
+                name: "ghost".into(),
+                secure: true,
+            },
+            None,
+            v(8, 3),
+        ) {
+            Err(MutateError::NotFound(_)) => {}
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_wordpress_auto_login_updates_linked_in_place() {
+        let mut cfg = Config::default();
+        let r = empty_router();
+        cfg.linked
+            .push(Site::linked("blog", "/srv/blog", v(8, 3)).unwrap());
+        apply(
+            &mut cfg,
+            &r,
+            &Request::SetWordpressAutoLogin {
+                name: "blog".into(),
+                enabled: true,
+                user: Some("editor".into()),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert_eq!(cfg.linked.len(), 1);
+        assert!(cfg.linked[0].wp_auto_login());
+        assert_eq!(cfg.linked[0].wp_auto_login_user(), Some("editor"));
+
+        apply(
+            &mut cfg,
+            &r,
+            &Request::SetWordpressAutoLogin {
+                name: "blog".into(),
+                enabled: false,
+                user: None,
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(!cfg.linked[0].wp_auto_login());
+        assert_eq!(cfg.linked[0].wp_auto_login_user(), None);
+    }
+
+    #[test]
+    fn set_wordpress_auto_login_records_override_keeping_parked() {
+        let mut cfg = Config::default();
+        let r = router_with_parked("blog", "/srv/blog");
+        let a = apply(
+            &mut cfg,
+            &r,
+            &Request::SetWordpressAutoLogin {
+                name: "blog".into(),
+                enabled: true,
+                user: Some("editor".into()),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(!a.summary.contains("linked"));
+        assert!(cfg.linked.is_empty());
+        let ov = cfg.overrides.get("/srv/blog").expect("override stored");
+        assert_eq!(ov.wp_auto_login, Some(true));
+        assert_eq!(ov.wp_auto_login_user.as_deref(), Some("editor"));
+    }
+
+    #[test]
+    fn set_wordpress_auto_login_unknown_is_not_found() {
+        let mut cfg = Config::default();
+        let r = empty_router();
+        match apply(
+            &mut cfg,
+            &r,
+            &Request::SetWordpressAutoLogin {
+                name: "ghost".into(),
+                enabled: true,
+                user: None,
+            },
+            None,
+            v(8, 3),
+        ) {
+            Err(MutateError::NotFound(_)) => {}
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_front_controller_updates_linked_in_place() {
+        let mut cfg = Config::default();
+        let r = empty_router();
+        cfg.linked
+            .push(Site::linked("app", "/srv/app", v(8, 3)).unwrap());
+        apply(
+            &mut cfg,
+            &r,
+            &Request::SetFrontController {
+                name: "app".into(),
+                enabled: true,
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert_eq!(cfg.linked[0].front_controller(), Some(true));
+
+        apply(
+            &mut cfg,
+            &r,
+            &Request::SetFrontController {
+                name: "app".into(),
+                enabled: false,
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert_eq!(cfg.linked[0].front_controller(), Some(false));
+    }
+
+    #[test]
+    fn set_front_controller_records_override_keeping_parked() {
+        let mut cfg = Config::default();
+        let r = router_with_parked("app", "/srv/app");
+        let a = apply(
+            &mut cfg,
+            &r,
+            &Request::SetFrontController {
+                name: "app".into(),
+                enabled: false,
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(!a.summary.contains("linked"));
+        assert!(cfg.linked.is_empty());
+        assert_eq!(
+            cfg.overrides
+                .get("/srv/app")
+                .and_then(|o| o.front_controller),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn set_front_controller_unknown_is_not_found() {
+        let mut cfg = Config::default();
+        let r = empty_router();
+        match apply(
+            &mut cfg,
+            &r,
+            &Request::SetFrontController {
+                name: "ghost".into(),
+                enabled: true,
+            },
+            None,
+            v(8, 3),
+        ) {
+            Err(MutateError::NotFound(_)) => {}
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mixed_case_name_resolves_lowercased_site() {
+        let mut cfg = Config::default();
+        let r = router_with_parked("blog", "/srv/blog");
+        apply(
+            &mut cfg,
+            &r,
+            &Request::SetPhp {
+                name: "Blog".into(),
+                version: v(8, 4),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.linked.is_empty());
+        assert_eq!(cfg.overrides.get("/srv/blog").unwrap().php, Some(v(8, 4)));
+
+        cfg.linked
+            .push(Site::linked("foo", "/srv/foo", v(8, 3)).unwrap());
+        apply(
+            &mut cfg,
+            &r,
+            &Request::Unlink { name: "FOO".into() },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.linked.iter().all(|s| s.name() != "foo"));
+    }
+
+    fn create_group(cfg: &mut Config, name: &str) -> Result<Applied, MutateError> {
+        let r = empty_router();
+        apply(
+            cfg,
+            &r,
+            &Request::CreateGroup { name: name.into() },
+            None,
+            v(8, 3),
+        )
+    }
+
+    #[test]
+    fn create_group_appends_in_order() {
+        let mut cfg = Config::default();
+        create_group(&mut cfg, "Blog").unwrap();
+        create_group(&mut cfg, "Shop").unwrap();
+        assert_eq!(
+            cfg.groups.order,
+            vec!["Blog".to_string(), "Shop".to_string()]
+        );
+    }
+
+    #[test]
+    fn create_group_rejects_empty_reserved_and_duplicate() {
+        let mut cfg = Config::default();
+        assert!(matches!(
+            create_group(&mut cfg, "   "),
+            Err(MutateError::Invalid(_))
+        ));
+        assert!(matches!(
+            create_group(&mut cfg, "unallocated"),
+            Err(MutateError::Invalid(_))
+        ));
+        create_group(&mut cfg, "Blog").unwrap();
+        assert!(matches!(
+            create_group(&mut cfg, "blog"),
+            Err(MutateError::AlreadyExists(_))
+        ));
+        assert_eq!(cfg.groups.order, vec!["Blog".to_string()]);
+    }
+
+    #[test]
+    fn create_group_trims_name() {
+        let mut cfg = Config::default();
+        create_group(&mut cfg, "  Blog  ").unwrap();
+        assert_eq!(cfg.groups.order, vec!["Blog".to_string()]);
+    }
+
+    #[test]
+    fn delete_group_moves_members_to_unallocated_and_is_idempotent() {
+        let mut cfg = Config::default();
+        create_group(&mut cfg, "Blog").unwrap();
+        cfg.groups.members.insert("api".into(), "Blog".into());
+        cfg.groups.members.insert("shop".into(), "Blog".into());
+        let r = empty_router();
+        let a = apply(
+            &mut cfg,
+            &r,
+            &Request::DeleteGroup {
+                name: "Blog".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(a.summary.contains("deleted"));
+        assert!(cfg.groups.order.is_empty());
+        assert!(cfg.groups.members.is_empty());
+        let a2 = apply(
+            &mut cfg,
+            &r,
+            &Request::DeleteGroup {
+                name: "Blog".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(a2.summary.contains("was not a group"));
+    }
+
+    #[test]
+    fn set_group_order_requires_permutation() {
+        let mut cfg = Config::default();
+        create_group(&mut cfg, "Blog").unwrap();
+        create_group(&mut cfg, "Shop").unwrap();
+        let r = empty_router();
+        apply(
+            &mut cfg,
+            &r,
+            &Request::SetGroupOrder {
+                order: vec!["Shop".into(), "Blog".into()],
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.groups.order,
+            vec!["Shop".to_string(), "Blog".to_string()]
+        );
+
+        for bad in [
+            vec!["Shop".to_string()],
+            vec!["Blog".to_string(), "Nope".to_string()],
+            vec!["Blog".to_string(), "Shop".to_string(), "Extra".to_string()],
+        ] {
+            assert!(
+                matches!(
+                    apply(
+                        &mut cfg,
+                        &r,
+                        &Request::SetGroupOrder { order: bad.clone() },
+                        None,
+                        v(8, 3),
+                    ),
+                    Err(MutateError::Invalid(_))
+                ),
+                "expected Invalid for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn set_site_group_assigns_clears_and_lowercases() {
+        let mut cfg = Config::default();
+        create_group(&mut cfg, "Blog").unwrap();
+        let r = empty_router();
+        apply(
+            &mut cfg,
+            &r,
+            &Request::SetSiteGroup {
+                site: "API".into(),
+                group: Some("Blog".into()),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.groups.members.get("api").map(String::as_str),
+            Some("Blog")
+        );
+
+        apply(
+            &mut cfg,
+            &r,
+            &Request::SetSiteGroup {
+                site: "api".into(),
+                group: None,
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.groups.members.is_empty());
+    }
+
+    #[test]
+    fn group_matching_is_case_insensitive_and_canonicalises() {
+        let mut cfg = Config::default();
+        create_group(&mut cfg, "Blog").unwrap();
+        let r = empty_router();
+        apply(
+            &mut cfg,
+            &r,
+            &Request::SetSiteGroup {
+                site: "api".into(),
+                group: Some("BLOG".into()),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.groups.members.get("api").map(String::as_str),
+            Some("Blog")
+        );
+
+        apply(
+            &mut cfg,
+            &r,
+            &Request::DeleteGroup {
+                name: "blog".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.groups.order.is_empty());
+        assert!(cfg.groups.members.is_empty());
+    }
+
+    #[test]
+    fn set_site_group_unknown_group_is_not_found() {
+        let mut cfg = Config::default();
+        let r = empty_router();
+        match apply(
+            &mut cfg,
+            &r,
+            &Request::SetSiteGroup {
+                site: "api".into(),
+                group: Some("Ghost".into()),
+            },
+            None,
+            v(8, 3),
+        ) {
+            Err(MutateError::NotFound(_)) => {}
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+    }
+
+    fn rename_group(cfg: &mut Config, from: &str, to: &str) -> Result<Applied, MutateError> {
+        let r = empty_router();
+        apply(
+            cfg,
+            &r,
+            &Request::RenameGroup {
+                from: from.into(),
+                to: to.into(),
+            },
+            None,
+            v(8, 3),
+        )
+    }
+
+    #[test]
+    fn rename_group_keeps_position_and_moves_members() {
+        let mut cfg = Config::default();
+        create_group(&mut cfg, "Blog").unwrap();
+        create_group(&mut cfg, "Shop").unwrap();
+        cfg.groups.members.insert("api".into(), "Blog".into());
+        cfg.groups.members.insert("cart".into(), "Shop".into());
+        let a = rename_group(&mut cfg, "Blog", "Journal").unwrap();
+        assert!(a.summary.contains("renamed group Blog to Journal"));
+        assert_eq!(
+            cfg.groups.order,
+            vec!["Journal".to_string(), "Shop".to_string()]
+        );
+        assert_eq!(
+            cfg.groups.members.get("api").map(String::as_str),
+            Some("Journal")
+        );
+        assert_eq!(
+            cfg.groups.members.get("cart").map(String::as_str),
+            Some("Shop")
+        );
+    }
+
+    #[test]
+    fn rename_group_is_case_insensitive_and_canonicalises_members() {
+        let mut cfg = Config::default();
+        create_group(&mut cfg, "Blog").unwrap();
+        cfg.groups.members.insert("api".into(), "Blog".into());
+        rename_group(&mut cfg, "blog", "jOURNAL").unwrap();
+        assert_eq!(cfg.groups.order, vec!["jOURNAL".to_string()]);
+        assert_eq!(
+            cfg.groups.members.get("api").map(String::as_str),
+            Some("jOURNAL")
+        );
+    }
+
+    #[test]
+    fn rename_group_allows_case_only_change() {
+        let mut cfg = Config::default();
+        create_group(&mut cfg, "blog").unwrap();
+        cfg.groups.members.insert("api".into(), "blog".into());
+        rename_group(&mut cfg, "blog", "Blog").unwrap();
+        assert_eq!(cfg.groups.order, vec!["Blog".to_string()]);
+        assert_eq!(
+            cfg.groups.members.get("api").map(String::as_str),
+            Some("Blog")
+        );
+    }
+
+    #[test]
+    fn rename_group_trims_new_name() {
+        let mut cfg = Config::default();
+        create_group(&mut cfg, "Blog").unwrap();
+        rename_group(&mut cfg, "Blog", "  Journal  ").unwrap();
+        assert_eq!(cfg.groups.order, vec!["Journal".to_string()]);
+    }
+
+    #[test]
+    fn rename_group_rejects_collision_with_other_group() {
+        let mut cfg = Config::default();
+        create_group(&mut cfg, "Blog").unwrap();
+        create_group(&mut cfg, "Shop").unwrap();
+        assert!(matches!(
+            rename_group(&mut cfg, "Blog", "shop"),
+            Err(MutateError::AlreadyExists(_))
+        ));
+        assert_eq!(
+            cfg.groups.order,
+            vec!["Blog".to_string(), "Shop".to_string()]
+        );
+    }
+
+    #[test]
+    fn rename_group_rejects_empty_and_reserved() {
+        let mut cfg = Config::default();
+        create_group(&mut cfg, "Blog").unwrap();
+        assert!(matches!(
+            rename_group(&mut cfg, "Blog", "   "),
+            Err(MutateError::Invalid(_))
+        ));
+        assert!(matches!(
+            rename_group(&mut cfg, "Blog", "unallocated"),
+            Err(MutateError::Invalid(_))
+        ));
+        assert_eq!(cfg.groups.order, vec!["Blog".to_string()]);
+    }
+
+    #[test]
+    fn rename_group_unknown_from_is_not_found() {
+        let mut cfg = Config::default();
+        assert!(matches!(
+            rename_group(&mut cfg, "Ghost", "Journal"),
+            Err(MutateError::NotFound(_))
+        ));
+    }
+
+    fn router_with_domains(sites: &[(&str, &str, &[&str])]) -> SiteRouter {
+        let mut r = empty_router();
+        for (name, root, subs) in sites {
+            let effective: Vec<Domain> = subs
+                .iter()
+                .map(|s| Domain::parse_subpart(s).unwrap())
+                .collect();
+            let primary = effective
+                .iter()
+                .find(|d| !d.is_wildcard())
+                .cloned()
+                .unwrap_or_else(|| Domain::apex(name));
+            r.insert_with_domains(
+                Site::parked(name, root, v(8, 3)).unwrap(),
+                effective,
+                primary,
+            )
+            .unwrap();
+        }
+        r
+    }
+
+    fn add_domain(
+        cfg: &mut Config,
+        r: &SiteRouter,
+        name: &str,
+        domain: &str,
+    ) -> Result<Applied, MutateError> {
+        apply(
+            cfg,
+            r,
+            &Request::AddDomain {
+                name: name.into(),
+                domain: domain.into(),
+            },
+            None,
+            v(8, 3),
+        )
+    }
+
+    #[test]
+    fn add_domain_records_delta_for_linked() {
+        let mut cfg = Config::default();
+        cfg.linked
+            .push(Site::linked("foo", "/srv/foo", v(8, 3)).unwrap());
+        let r = router_with_domains(&[("foo", "/srv/foo", &["foo"])]);
+        add_domain(&mut cfg, &r, "foo", "corp.test").unwrap();
+        add_domain(&mut cfg, &r, "foo", "*.foo.test").unwrap();
+        let delta = cfg.domains.linked.get("foo").unwrap();
+        assert_eq!(delta.added.len(), 2);
+        assert_eq!(delta.added[0].as_str(), "corp");
+        assert_eq!(delta.added[1].as_str(), "*.foo");
+    }
+
+    #[test]
+    fn add_domain_parked_keys_by_docroot() {
+        let mut cfg = Config::default();
+        let r = router_with_domains(&[("blog", "/srv/blog", &["blog"])]);
+        add_domain(&mut cfg, &r, "blog", "corp.test").unwrap();
+        assert!(cfg.domains.linked.is_empty());
+        assert!(cfg.domains.parked.contains_key("/srv/blog"));
+    }
+
+    #[test]
+    fn add_domain_rejects_claim_by_other_site() {
+        let mut cfg = Config::default();
+        let r =
+            router_with_domains(&[("foo", "/srv/foo", &["foo"]), ("bar", "/srv/bar", &["bar"])]);
+        match add_domain(&mut cfg, &r, "bar", "foo.test") {
+            Err(MutateError::AlreadyExists(_)) => {}
+            other => panic!("expected AlreadyExists, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn add_domain_rejects_not_under_tld() {
+        let mut cfg = Config::default();
+        let r = router_with_domains(&[("foo", "/srv/foo", &["foo"])]);
+        match add_domain(&mut cfg, &r, "foo", "foo.example") {
+            Err(MutateError::Invalid(_)) => {}
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remove_added_domain_and_reject_last_exact() {
+        let mut cfg = Config::default();
+        let r = router_with_domains(&[("foo", "/srv/foo", &["foo"])]);
+        add_domain(&mut cfg, &r, "foo", "corp.test").unwrap();
+        apply(
+            &mut cfg,
+            &r,
+            &Request::RemoveDomain {
+                name: "foo".into(),
+                domain: "corp.test".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(!cfg.domains.parked.contains_key("/srv/foo"));
+        match apply(
+            &mut cfg,
+            &r,
+            &Request::RemoveDomain {
+                name: "foo".into(),
+                domain: "foo.test".into(),
+            },
+            None,
+            v(8, 3),
+        ) {
+            Err(MutateError::Invalid(_)) => {}
+            other => panic!("expected Invalid keeping an exact, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn change_primary_and_suppress_apex() {
+        let mut cfg = Config::default();
+        let r = router_with_domains(&[("foo", "/srv/foo", &["foo"])]);
+        apply(
+            &mut cfg,
+            &r,
+            &Request::SetPrimaryDomain {
+                name: "foo".into(),
+                domain: "corp.test".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        apply(
+            &mut cfg,
+            &r,
+            &Request::RemoveDomain {
+                name: "foo".into(),
+                domain: "foo.test".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        let delta = cfg.domains.parked.get("/srv/foo").unwrap();
+        assert_eq!(delta.added, vec![Domain::parse_subpart("corp").unwrap()]);
+        assert_eq!(delta.suppressed, vec![Domain::apex("foo")]);
+        assert_eq!(delta.primary, Some(Domain::parse_subpart("corp").unwrap()));
+    }
+
+    #[test]
+    fn set_primary_rejects_wildcard() {
+        let mut cfg = Config::default();
+        let r = router_with_domains(&[("foo", "/srv/foo", &["foo"])]);
+        match apply(
+            &mut cfg,
+            &r,
+            &Request::SetPrimaryDomain {
+                name: "foo".into(),
+                domain: "*.foo.test".into(),
+            },
+            None,
+            v(8, 3),
+        ) {
+            Err(MutateError::Invalid(_)) => {}
+            other => panic!("expected Invalid for wildcard primary, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reset_domains_clears_delta() {
+        let mut cfg = Config::default();
+        let r = router_with_domains(&[("foo", "/srv/foo", &["foo"])]);
+        add_domain(&mut cfg, &r, "foo", "corp.test").unwrap();
+        apply(
+            &mut cfg,
+            &r,
+            &Request::ResetDomains { name: "foo".into() },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.domains.is_empty());
+    }
+
+    #[test]
+    fn add_domain_unknown_site_is_not_found() {
+        let mut cfg = Config::default();
+        let r = empty_router();
+        match add_domain(&mut cfg, &r, "ghost", "corp.test") {
+            Err(MutateError::NotFound(_)) => {}
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+    }
+
+    fn cfg_with_proxy(name: &str) -> Config {
+        let mut cfg = Config::default();
+        apply(
+            &mut cfg,
+            &empty_router(),
+            &Request::AddProxy {
+                name: name.into(),
+                url: "http://127.0.0.1:48087".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        cfg
+    }
+
+    #[test]
+    fn add_domain_to_proxy_records_a_proxy_delta() {
+        let mut cfg = cfg_with_proxy("account-dev");
+        let r = empty_router();
+        add_domain(&mut cfg, &r, "account-dev", "custom-domain.test").unwrap();
+        let delta = cfg.domains.proxy.get("account-dev").unwrap();
+        assert_eq!(
+            delta.added,
+            vec![Domain::parse_subpart("custom-domain").unwrap()]
+        );
+        assert!(cfg.domains.linked.is_empty());
+        assert!(cfg.domains.parked.is_empty());
+    }
+
+    #[test]
+    fn remove_primary_and_reset_domains_work_on_a_proxy() {
+        let mut cfg = cfg_with_proxy("reverb");
+        let r = empty_router();
+        apply(
+            &mut cfg,
+            &r,
+            &Request::SetPrimaryDomain {
+                name: "reverb".into(),
+                domain: "corp.test".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        let delta = cfg.domains.proxy.get("reverb").unwrap();
+        assert_eq!(delta.added, vec![Domain::parse_subpart("corp").unwrap()]);
+        assert_eq!(delta.primary, Some(Domain::parse_subpart("corp").unwrap()));
+
+        apply(
+            &mut cfg,
+            &r,
+            &Request::RemoveDomain {
+                name: "reverb".into(),
+                domain: "corp.test".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.domains.proxy.is_empty());
+
+        add_domain(&mut cfg, &r, "reverb", "corp.test").unwrap();
+        apply(
+            &mut cfg,
+            &r,
+            &Request::ResetDomains {
+                name: "reverb".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.domains.is_empty());
+    }
+
+    #[test]
+    fn remove_last_exact_domain_of_a_proxy_is_refused() {
+        let mut cfg = cfg_with_proxy("reverb");
+        let r = empty_router();
+        match apply(
+            &mut cfg,
+            &r,
+            &Request::RemoveDomain {
+                name: "reverb".into(),
+                domain: "reverb.test".into(),
+            },
+            None,
+            v(8, 3),
+        ) {
+            Err(MutateError::Invalid(msg)) => {
+                assert_eq!(msg, "reverb must keep at least one exact domain");
+            }
+            other => panic!("expected Invalid keeping an exact, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn add_domain_to_proxy_rejects_a_domain_owned_by_a_site() {
+        let mut cfg = cfg_with_proxy("reverb");
+        let r = router_with_domains(&[("foo", "/srv/foo", &["foo"])]);
+        match add_domain(&mut cfg, &r, "reverb", "foo.test") {
+            Err(MutateError::AlreadyExists(msg)) => {
+                assert_eq!(msg, "foo.test already routes to foo");
+            }
+            other => panic!("expected AlreadyExists, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remove_proxy_prunes_its_domain_delta() {
+        let mut cfg = cfg_with_proxy("reverb");
+        let r = empty_router();
+        add_domain(&mut cfg, &r, "reverb", "corp.test").unwrap();
+        assert!(cfg.domains.proxy.contains_key("reverb"));
+        apply(
+            &mut cfg,
+            &r,
+            &Request::RemoveProxy {
+                name: "Reverb".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.proxies.is_empty());
+        assert!(cfg.domains.is_empty());
+    }
+
+    #[test]
+    fn set_php_on_a_proxy_name_says_it_is_a_proxy() {
+        let mut cfg = cfg_with_proxy("reverb");
+        let r = empty_router();
+        match apply(
+            &mut cfg,
+            &r,
+            &Request::SetPhp {
+                name: "Reverb".into(),
+                version: v(8, 4),
+            },
+            None,
+            v(8, 3),
+        ) {
+            Err(MutateError::NotFound(msg)) => assert_eq!(
+                msg,
+                "no site named reverb (reverb is a proxy - this command applies only to sites)"
+            ),
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+        assert!(matches!(
+            not_found_site(&Config::default(), "ghost"),
+            MutateError::NotFound(ref m) if m == "no site named ghost"
+        ));
+    }
+
+    #[test]
+    fn add_proxy_rejects_an_apex_already_routed_to_a_site() {
+        let mut cfg = Config::default();
+        let r = router_with_domains(&[("foo", "/srv/foo", &["foo", "api.foo"])]);
+        match apply(
+            &mut cfg,
+            &r,
+            &Request::AddProxy {
+                name: "api.foo".into(),
+                url: "http://127.0.0.1:9011".into(),
+            },
+            None,
+            v(8, 3),
+        ) {
+            Err(MutateError::AlreadyExists(msg)) => {
+                assert_eq!(msg, "api.foo.test already routes to foo");
+            }
+            other => panic!("expected AlreadyExists, got {other:?}"),
+        }
+        assert!(cfg.proxies.is_empty());
+    }
+
+    #[test]
+    fn add_proxy_invalid_name_renders_the_core_message_once() {
+        let mut cfg = Config::default();
+        let r = empty_router();
+        match apply(
+            &mut cfg,
+            &r,
+            &Request::AddProxy {
+                name: "api..foo".into(),
+                url: "http://127.0.0.1:9011".into(),
+            },
+            None,
+            v(8, 3),
+        ) {
+            Err(MutateError::Invalid(msg)) => assert_eq!(
+                msg,
+                "proxy name \"api..foo\" is invalid: domain must not contain an empty label"
+            ),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn link_migrates_parked_domain_delta() {
+        let mut cfg = Config::default();
+        cfg.domains.parked.insert(
+            "/srv/foo".into(),
+            DomainDelta {
+                added: vec![Domain::parse_subpart("corp").unwrap()],
+                suppressed: vec![],
+                primary: None,
+            },
+        );
+        let r = empty_router();
+        apply(
+            &mut cfg,
+            &r,
+            &Request::Link {
+                name: "foo".into(),
+                path: PathBuf::from("/ignored"),
+            },
+            Some(PathBuf::from("/srv/foo")),
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.domains.parked.is_empty());
+        assert!(cfg.domains.linked.contains_key("foo"));
+    }
+
+    #[test]
+    fn unlink_reparks_migrates_domain_delta_to_parked() {
+        let mut cfg = Config::default();
+        cfg.parked.paths.insert("/srv".into());
+        cfg.linked
+            .push(Site::linked("foo", "/srv/foo", v(8, 3)).unwrap());
+        cfg.domains.linked.insert(
+            "foo".into(),
+            DomainDelta {
+                added: vec![Domain::parse_subpart("corp").unwrap()],
+                suppressed: vec![],
+                primary: Some(Domain::parse_subpart("corp").unwrap()),
+            },
+        );
+        let r = empty_router();
+        apply(
+            &mut cfg,
+            &r,
+            &Request::Unlink { name: "foo".into() },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.domains.linked.is_empty());
+        let delta = cfg.domains.parked.get("/srv/foo").unwrap();
+        assert_eq!(delta.added, vec![Domain::parse_subpart("corp").unwrap()]);
+        assert_eq!(delta.primary, Some(Domain::parse_subpart("corp").unwrap()));
+    }
+
+    #[test]
+    fn unlink_without_parked_parent_drops_domain_delta() {
+        let mut cfg = Config::default();
+        cfg.linked
+            .push(Site::linked("foo", "/srv/foo", v(8, 3)).unwrap());
+        cfg.domains.linked.insert(
+            "foo".into(),
+            DomainDelta {
+                added: vec![Domain::parse_subpart("corp").unwrap()],
+                suppressed: vec![],
+                primary: None,
+            },
+        );
+        let r = empty_router();
+        apply(
+            &mut cfg,
+            &r,
+            &Request::Unlink { name: "foo".into() },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.domains.is_empty());
+    }
+
+    #[test]
+    fn error_code_mapping() {
+        assert_eq!(
+            error_code(&MutateError::NotFound("x".into())),
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            error_code(&MutateError::AlreadyExists("x".into())),
+            ErrorCode::AlreadyExists
+        );
+        assert_eq!(
+            error_code(&MutateError::Invalid("x".into())),
+            ErrorCode::InvalidPath
+        );
+    }
+}

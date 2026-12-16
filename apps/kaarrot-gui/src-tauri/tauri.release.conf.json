@@ -1,0 +1,11 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "build": {
+    "beforeBuildCommand": "npm run build:sidecars && npm run fetch:vc-redist && npm run build"
+  },
+  "bundle": {
+    "resources": {
+      "windows/redist/vc_redist.x64.exe": "redist/vc_redist.x64.exe"
+    }
+  }
+}

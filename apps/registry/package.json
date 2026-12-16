@@ -1,0 +1,11 @@
+{
+  "name": "kaarrot-registry",
+  "private": true,
+  "description": "Serves the signed hosted binary list at registry.kaarrot.com",
+  "scripts": {
+    "deploy": "wrangler pages deploy --branch main"
+  },
+  "devDependencies": {
+    "wrangler": "^4.166.0"
+  }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "kaarrot-tooling"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kaarrot-core.workspace = true
+kaarrot-platform.workspace = true
+kaarrot-db.workspace = true
+kaarrot-vhost.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

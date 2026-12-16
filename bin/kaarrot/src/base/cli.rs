@@ -1,0 +1,1034 @@
+use std::path::PathBuf;
+
+/// Top-level parser. `kaarrot` is a thin `kaarrot-ipc` client of the `kaarrotd` daemon.
+#[derive(clap::Parser, Debug)]
+#[command(name = "kaarrot", version, about = "Kaarrot CLI - talks to the kaarrotd daemon")]
+pub struct Cli {
+    /// Emit machine-readable JSON instead of human-readable text.
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// Subcommand to run.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// CLI subcommands. Each maps to exactly one [`kaarrot_ipc::base::Request`].
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum Command {
+    /// Check that the daemon is alive.
+    Ping,
+    /// List every parked or linked site.
+    Sites,
+    /// Park a directory: each of its child directories becomes a `.test` site.
+    Park {
+        /// Directory to park.
+        path: PathBuf,
+    },
+    /// Link a single directory as a named site. With one argument, infers
+    /// whichever of name/path is missing; with none, links the current
+    /// directory under its folder name.
+    Link {
+        /// A site name (bare word), or a directory to link (its folder name
+        /// becomes the site name). Omit entirely to link the current
+        /// directory.
+        name_or_path: Option<String>,
+        /// Directory to serve, when the first argument is a name. Omit to
+        /// use the current directory.
+        path: Option<PathBuf>,
+    },
+    /// Remove a linked site by name.
+    Unlink {
+        /// Site name to remove.
+        name: String,
+    },
+    /// Un-park a directory: removes it from the parked set so its child
+    /// directories stop being served. Linked sites are untouched.
+    Unpark {
+        /// Directory to un-park (run `kaarrot list parked` to see the exact paths).
+        path: PathBuf,
+    },
+    /// Set the PHP version. One argument (`kaarrot use 8.5`) sets the **global**
+    /// default - the terminal `php` shim and the site fallback. Two arguments
+    /// (`kaarrot use <site> 8.5`) set a single site's version.
+    Use {
+        /// A PHP version (global) or a site name (when `version` is given).
+        first: String,
+        /// PHP version for the named site; omit to set the global default.
+        version: Option<String>,
+    },
+    /// Manage per-version PHP settings (currently: custom extensions).
+    Php {
+        /// What to manage.
+        #[command(subcommand)]
+        action: PhpAction,
+    },
+    /// Set a global PHP ini default (e.g. `kaarrot set php memory_limit 512M`).
+    Set {
+        /// What to set.
+        #[command(subcommand)]
+        target: SetTarget,
+    },
+    /// Reset a global PHP ini default to PHP's built-in value.
+    Unset {
+        /// What to reset.
+        #[command(subcommand)]
+        target: UnsetTarget,
+    },
+    /// Install a component (currently: a PHP version).
+    Install {
+        /// What to install.
+        #[command(subcommand)]
+        target: InstallTarget,
+    },
+    /// Restart a component's process (currently: a PHP FPM pool).
+    Restart {
+        /// What to restart.
+        #[command(subcommand)]
+        target: RestartTarget,
+    },
+    /// Uninstall a component, or kaarrot itself.
+    ///
+    /// With a subcommand (`php`/`tool`) removes that component via the daemon.
+    /// With no subcommand, fully uninstalls kaarrot from this machine: config,
+    /// data, downloads, the PATH entry, the daemon service, and - when run with
+    /// `sudo` - the system-level trust/resolver/port changes from `elevate`.
+    /// Prompts for confirmation first unless `--yes` is given.
+    Uninstall {
+        /// What to uninstall; omit to uninstall kaarrot entirely.
+        #[command(subcommand)]
+        target: Option<UninstallTarget>,
+        /// Skip the confirmation prompt (only affects the full uninstall).
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// List installed components (currently: PHP versions).
+    List {
+        /// What to list.
+        #[command(subcommand)]
+        target: ListTarget,
+    },
+    /// Check for a Kaarrot self-update, or update an installed component.
+    ///
+    /// `kaarrot update` (no subcommand) reports whether a newer Kaarrot is available
+    /// on your channel; `kaarrot update php [version]` upgrades PHP patches.
+    Update {
+        /// What to update. Omit to check for a Kaarrot self-update.
+        #[command(subcommand)]
+        target: Option<UpdateTarget>,
+        /// Apply the self-update: download, verify, and install the new version,
+        /// then restart. Without it, only check and report.
+        #[arg(long)]
+        yes: bool,
+        /// Use the edge (pre-release / RC) channel for this run. With `--yes`,
+        /// also makes edge the saved default.
+        #[arg(long, conflicts_with = "stable")]
+        edge: bool,
+        /// Use the stable channel for this run. With `--yes`, also resets the
+        /// saved default to stable.
+        #[arg(long)]
+        stable: bool,
+        /// Allow a downgrade (e.g. moving from a newer pre-release to stable).
+        #[arg(long, requires = "yes")]
+        force: bool,
+    },
+    /// List local managed services and their status.
+    Services,
+    /// List installable dev tools (Composer, Node, Bun) and their install status.
+    Tools,
+    /// Manage a local service (redis, mysql, mariadb, postgres, meilisearch).
+    Service {
+        /// What to do.
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+    /// Manage databases inside a running SQL service (mysql, mariadb, postgres).
+    Db {
+        /// What to do.
+        #[command(subcommand)]
+        action: DbAction,
+    },
+    /// Publish a local site to the internet via a Cloudflare Tunnel.
+    Tunnel {
+        /// What to do.
+        #[command(subcommand)]
+        action: TunnelAction,
+    },
+    /// Inspect emails captured by the built-in mail server.
+    Mail {
+        /// What to do.
+        #[command(subcommand)]
+        action: MailAction,
+    },
+    /// Show a snapshot of daemon, proxy, DNS, ports, CA, and PHP health.
+    Status,
+    /// Diagnose common problems; `kaarrot doctor fix` attempts safe repairs.
+    Doctor {
+        /// Optional action; omit to only report, `fix` to attempt repairs.
+        #[command(subcommand)]
+        action: Option<DoctorAction>,
+    },
+    /// Serve a site over HTTPS (promotes a parked site to a linked entry).
+    Secure {
+        /// Site name.
+        name: String,
+    },
+    /// Stop serving a site over HTTPS.
+    Unsecure {
+        /// Site name.
+        name: String,
+    },
+    /// Set the directory a site is served from (its web root), e.g.
+    /// `kaarrot root myapp public` for a Laravel app. With `--auto` (or no path),
+    /// reset the site to automatic framework detection.
+    Root {
+        /// Site name.
+        name: String,
+        /// Served directory, relative to the site's folder (or an absolute path
+        /// inside it). Omit with `--auto` to reset to auto-detection.
+        path: Option<String>,
+        /// Reset the site to automatic web-root detection.
+        #[arg(long)]
+        auto: bool,
+    },
+    /// Route all requests through a site's front controller (`index.php`), or
+    /// execute named `.php` files directly. Frameworks served from a subdir
+    /// (Laravel, ...) default `on`; plain and `WordPress` sites default `off`.
+    FrontController {
+        /// Site name.
+        name: String,
+        /// `on` funnels every request through `index.php`; `off` executes the
+        /// named `.php` directly.
+        state: OnOff,
+    },
+    /// Manage a site's or whole-host proxy's routable domains (add/remove
+    /// domains, subdomains and wildcards, and change the primary domain).
+    Domain {
+        /// What to do.
+        #[command(subcommand)]
+        action: DomainAction,
+    },
+    /// Manage reverse proxies: a whole-host proxy (`reverb.test` → a running
+    /// service) or a path rule on an existing site (`app.test/app` → a service).
+    Proxy {
+        /// What to do.
+        #[command(subcommand)]
+        action: ProxyAction,
+    },
+    /// Manage a site's routing rules: URIs under a path prefix that match no
+    /// real file are handled by a target inside the site (`/api` →
+    /// `api/index.php`, or `/` → `index.html` for a JavaScript SPA).
+    Route {
+        /// What to do.
+        #[command(subcommand)]
+        action: RouteAction,
+    },
+    /// Grant kaarrot OS-level privileges (run via `sudo`). No subcommand = all.
+    Elevate {
+        /// Which privilege to grant; omit to grant all.
+        #[command(subcommand)]
+        target: Option<ElevateTarget>,
+    },
+    /// Revert what `elevate` configured (run via `sudo`). No subcommand = all.
+    Unelevate {
+        /// Which privilege to revert; omit to revert all.
+        #[command(subcommand)]
+        target: Option<ElevateTarget>,
+    },
+    /// Add or remove kaarrot's shim directory (`php`, `composer`, …) from your
+    /// shell's PATH. Local - does not talk to the daemon.
+    Path {
+        /// What to do.
+        #[command(subcommand)]
+        action: PathAction,
+    },
+    /// Run a script under the default PHP version with pcov coverage enabled -
+    /// the discoverable front door to the `phpcover` shim. Everything after
+    /// `coverage` is passed straight through to PHP. To pin a specific version,
+    /// use the `php<version>cover` shim (e.g. `php8.4cover`) instead. Local -
+    /// execs PHP directly and does not talk to the daemon. (Unix only.)
+    Coverage {
+        /// Arguments forwarded verbatim to PHP, e.g. `artisan test --coverage`.
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            num_args = 0..,
+            value_name = "ARGS"
+        )]
+        args: Vec<std::ffi::OsString>,
+    },
+    /// Run a tool under the PHP version pinned to a site - the one its web
+    /// requests use - instead of the global default. The site is the one
+    /// containing the current directory, or `--site <name>`; outside any site,
+    /// the global default is used. Everything after the tool is passed
+    /// straight through, so `--site`/`--json` must come *before* it (e.g.
+    /// `kaarrot exec --site blog php -v`). The bare `php` and `composer` shims are
+    /// unaffected and still use the global default. `-h`/`--help` go to the
+    /// tool, so use `kaarrot help exec` for this command's own help. Local -
+    /// execs PHP directly. (Unix only.)
+    #[command(disable_help_flag = true)]
+    Exec {
+        /// Run under this site's pinned version instead of the current
+        /// directory's. Unlike the cwd lookup this never falls back: an
+        /// unknown name is an error.
+        #[arg(long, value_name = "NAME")]
+        site: Option<String>,
+        /// Which tool to run.
+        tool: ExecTool,
+        /// Arguments forwarded verbatim to the tool, e.g. `artisan test`.
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            num_args = 0..,
+            value_name = "ARGS"
+        )]
+        args: Vec<std::ffi::OsString>,
+    },
+    /// Print the absolute path of the binary `kaarrot exec` would use, resolved
+    /// the same way (current directory's site, or `--site <name>`). With
+    /// `--json`, reports the version and which site it came from too. Local -
+    /// does not run anything. (Unix only.)
+    Which {
+        /// Which tool to report.
+        tool: WhichTool,
+        /// Report the binary for this site instead of the current directory's.
+        #[arg(long, value_name = "NAME")]
+        site: Option<String>,
+    },
+    /// Serve Kaarrot's tools to AI agents over MCP on stdin/stdout. Not meant to be
+    /// run by hand: an agent spawns it. Register it once, e.g.
+    /// `claude mcp add --scope user kaarrot -- kaarrot mcp`. Tools are served only
+    /// when AI Agents is enabled in Kaarrot's General settings.
+    Mcp,
+    /// Expose your `.test` sites to other devices on the LAN, or check/disable
+    /// that exposure. See `kaarrot remote-setup` to provision a device.
+    Lan {
+        /// What to do.
+        #[command(subcommand)]
+        action: LanAction,
+    },
+    /// Mint a one-time bootstrap command to provision another device (installs
+    /// Kaarrot's CA and points its `.test` resolver here). Requires LAN mode on.
+    RemoteSetup,
+}
+
+/// `kaarrot lan <action>`.
+#[derive(clap::Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LanAction {
+    /// Turn LAN exposure on (persists + restarts the daemon to re-bind).
+    Enable,
+    /// Turn LAN exposure off (persists + restarts the daemon to re-bind).
+    Disable,
+    /// Show LAN exposure state: configured vs effective, the LAN IP, and the
+    /// next privileged step if any.
+    Status,
+}
+
+/// A tool `kaarrot exec` can run under a site's pinned PHP version.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecTool {
+    /// The PHP CLI itself.
+    Php,
+    /// The bundled Composer phar, run under that PHP.
+    Composer,
+}
+
+/// A tool `kaarrot which` can report the path of. Deliberately separate from
+/// [`ExecTool`] so `kaarrot which composer` - which would have to mean the phar,
+/// not a binary - is rejected at parse time rather than silently answered.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhichTool {
+    /// The PHP CLI binary.
+    Php,
+}
+
+/// A binary on/off toggle argument (e.g. `kaarrot front-controller <name> on`).
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnOff {
+    /// Turn the setting on.
+    On,
+    /// Turn the setting off.
+    Off,
+}
+
+impl OnOff {
+    /// `true` for [`OnOff::On`].
+    #[must_use]
+    pub fn is_on(self) -> bool {
+        matches!(self, OnOff::On)
+    }
+}
+
+/// Action of `kaarrot path`.
+#[derive(clap::Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathAction {
+    /// Add kaarrot's bin dir to your shell startup file (idempotent).
+    Install,
+    /// Remove the kaarrot PATH block from your shell startup file.
+    Uninstall,
+    /// Print the shell snippet without modifying any file (for manual `eval`).
+    Print,
+}
+
+/// Action of `kaarrot proxy`.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum ProxyAction {
+    /// Add a proxy. Two arguments create a whole-host proxy
+    /// (`kaarrot proxy add reverb http://localhost:8080`); three attach a path rule
+    /// to an existing site (`kaarrot proxy add myapp /app http://127.0.0.1:8080`).
+    Add {
+        /// A proxy name, which may be dotted (`api.account`), or a site name
+        /// (path rule).
+        first: String,
+        /// The upstream URL (whole-host), or the path prefix (path rule).
+        second: String,
+        /// The upstream URL, when the second argument is a path prefix.
+        third: Option<String>,
+    },
+    /// Remove a proxy. One argument removes a whole-host proxy
+    /// (`kaarrot proxy remove reverb`); two remove a site's path rule
+    /// (`kaarrot proxy remove myapp /app`).
+    Remove {
+        /// A whole-host proxy name, possibly dotted, or a site name (with a
+        /// path prefix).
+        target: String,
+        /// The path prefix, when removing a site's path rule.
+        prefix: Option<String>,
+    },
+    /// List whole-host proxies and per-site path rules.
+    List,
+}
+
+/// Action of `kaarrot route`.
+///
+/// Distinct from [`ProxyAction`]: a proxy rule forwards to a running HTTP
+/// service, a routing rule resolves to a file inside the site's own web root.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum RouteAction {
+    /// Add a routing rule. Requests under `prefix` that match no real file are
+    /// handled by `target`, a path relative to the site's web root. A `.php`
+    /// target runs as a nested front controller; anything else is served as a
+    /// static file.
+    Add {
+        /// Site name.
+        site: String,
+        /// Path prefix, e.g. `/api` (or `/` to catch everything).
+        prefix: String,
+        /// Target relative to the site's web root, e.g. `api/index.php`.
+        target: String,
+    },
+    /// Remove a routing rule from a site by its path prefix.
+    Remove {
+        /// Site name.
+        site: String,
+        /// Path prefix to remove.
+        prefix: String,
+    },
+    /// List routing rules. A site whose web root holds an `index.html` and no
+    /// `index.php` already gets SPA routing automatically, with no rule.
+    List {
+        /// Site name; omit to list every site's rules.
+        site: Option<String>,
+    },
+}
+
+/// Action of `kaarrot domain`.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum DomainAction {
+    /// List a site's domains (primary marked), or all sites' domains with no
+    /// argument.
+    List {
+        /// Site name; omit to list every site's domains.
+        site: Option<String>,
+    },
+    /// Add a domain to a site or whole-host proxy: an exact host
+    /// (`api.myapp.test`) or a single-label wildcard (`*.myapp.test`).
+    Add {
+        /// Site or proxy name.
+        site: String,
+        /// Full domain FQDN under the configured TLD.
+        domain: String,
+    },
+    /// Remove a domain from a site or whole-host proxy. At least one exact
+    /// domain must remain.
+    Remove {
+        /// Site or proxy name.
+        site: String,
+        /// Full domain FQDN to remove.
+        domain: String,
+    },
+    /// Set a site's or whole-host proxy's primary (canonical) domain. Must be an
+    /// exact domain; it is added if not already present.
+    Primary {
+        /// Site or proxy name.
+        site: String,
+        /// Full domain FQDN to make primary.
+        domain: String,
+    },
+    /// Reset a site's or whole-host proxy's domains to the default (its
+    /// `{name}.{tld}` apex only).
+    Reset {
+        /// Site or proxy name.
+        site: String,
+    },
+}
+
+/// Action of `kaarrot service`.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum ServiceAction {
+    /// List installable versions per service (queries the distribution).
+    Available,
+    /// Install a service version (downloads a prebuilt build).
+    Install {
+        /// Service id: `redis`, `mysql`, `mariadb`, `postgres`, or `meilisearch`.
+        service: String,
+        /// Version to install, e.g. `8` (see `kaarrot service available`).
+        version: String,
+    },
+    /// Switch a service to a different version (upgrade or downgrade). Installs
+    /// the new version, restarts onto it, and removes the old one.
+    ChangeVersion {
+        /// Service id.
+        service: String,
+        /// Version to switch to, e.g. `9.1.0` (see `kaarrot service available`).
+        version: String,
+    },
+    /// Uninstall a service version. Keeps the datadir unless `--purge`.
+    Uninstall {
+        /// Service id.
+        service: String,
+        /// Version to remove.
+        version: String,
+        /// Also delete the engine's stored data (destructive).
+        #[arg(long)]
+        purge: bool,
+    },
+    /// Start (and enable auto-start for) a service.
+    Start {
+        /// Service id.
+        service: String,
+    },
+    /// Stop (and disable auto-start for) a service.
+    Stop {
+        /// Service id.
+        service: String,
+    },
+    /// Restart a service.
+    Restart {
+        /// Service id.
+        service: String,
+    },
+    /// Set the port a service listens on (applies on next start/restart).
+    SetPort {
+        /// Service id.
+        service: String,
+        /// Loopback port.
+        port: u16,
+    },
+    /// Set a service configuration override (applies on the next restart).
+    ///
+    /// Only the name and value shape are checked; whether the engine accepts
+    /// the setting is the engine's business. Not every service supports
+    /// overrides.
+    Set {
+        /// Service id.
+        service: String,
+        /// Directive name, e.g. `max_connections`.
+        key: String,
+        /// Directive value, e.g. `500`.
+        value: String,
+    },
+    /// Remove a service configuration override (applies on the next restart).
+    Unset {
+        /// Service id.
+        service: String,
+        /// Directive name to remove.
+        key: String,
+    },
+    /// Show a service's stored configuration overrides.
+    Overrides {
+        /// Service id.
+        service: String,
+    },
+    /// Show the last lines of a service's log.
+    Logs {
+        /// Service id.
+        service: String,
+        /// Number of trailing lines to show.
+        #[arg(long, default_value_t = 100)]
+        lines: u32,
+    },
+    /// Add a new service instance (a DB/cache/search engine, or a per-site app
+    /// server like `reverb`).
+    Add {
+        /// Service type id: `redis`, `mysql`, `mariadb`, `postgres`, `meilisearch`, or `reverb`.
+        #[arg(long = "type")]
+        type_id: String,
+        /// Linked site name (required for a per-site type like `reverb`).
+        #[arg(long)]
+        site: Option<String>,
+        /// Explicit loopback port (defaults to the next free one).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Version to install (for a versioned type).
+        #[arg(long)]
+        version: Option<String>,
+        /// Start this instance with Kaarrot. Omit to use the type's default
+        /// (engines start with Kaarrot; per-site app servers do not).
+        #[arg(long)]
+        autostart: Option<OnOff>,
+    },
+    /// Remove a per-site service instance (e.g. `reverb:blog`).
+    Remove {
+        /// Instance wire id.
+        service: String,
+        /// Also delete the instance's stored state.
+        #[arg(long)]
+        purge: bool,
+    },
+    /// Set whether a service starts with Kaarrot.
+    SetAutostart {
+        /// Instance wire id.
+        service: String,
+        /// `on` to enable, `off` to disable.
+        state: OnOff,
+    },
+    /// Re-link a per-site instance (e.g. `reverb`) to a different site.
+    SetSite {
+        /// Current instance wire id.
+        service: String,
+        /// The new site to link to.
+        site: String,
+    },
+}
+
+/// Action of `kaarrot tunnel`.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum TunnelAction {
+    /// Download the `cloudflared` binary (required before sharing a site).
+    Install,
+    /// Share a site publicly via a Quick Tunnel (a random `*.trycloudflare.com`
+    /// URL). Requires `cloudflared` to be installed.
+    Share {
+        /// Site name (e.g. `app` or `app.test`).
+        site: String,
+    },
+    /// Stop sharing a site.
+    Stop {
+        /// Site name whose tunnel to stop.
+        site: String,
+    },
+    /// Show live tunnels and `cloudflared` install status.
+    Status,
+    /// Log in to a Cloudflare account (opens a browser) for Named Tunnels.
+    Login,
+    /// Create a named tunnel on the logged-in account.
+    Create {
+        /// The tunnel name to create.
+        name: String,
+    },
+    /// Delete a named tunnel from the account and forget it locally.
+    Delete {
+        /// The tunnel name to delete.
+        name: String,
+    },
+    /// List the named tunnels recorded locally.
+    List,
+    /// Route a public hostname to a named tunnel (creates the DNS record).
+    Route {
+        /// Tunnel name (or UUID) to route to.
+        tunnel: String,
+        /// Public hostname to create (on your Cloudflare domain).
+        hostname: String,
+    },
+    /// Set (or clear, with `--clear`) a site's persisted public hostname.
+    SetHost {
+        /// Site name.
+        site: String,
+        /// The public hostname to assign. Required unless `--clear` is given, so
+        /// forgetting it can't silently clear the mapping.
+        #[arg(required_unless_present = "clear")]
+        hostname: Option<String>,
+        /// Clear the site's hostname instead of setting one.
+        #[arg(long, conflicts_with = "hostname")]
+        clear: bool,
+    },
+    /// (Re)start the named tunnel, exposing every site that has a hostname set.
+    /// Requires login and a created tunnel.
+    Publish,
+    /// Stop the named tunnel (takes every named site offline).
+    Unpublish,
+}
+
+/// Action of `kaarrot db`.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum DbAction {
+    /// List the databases in a running SQL service.
+    List {
+        /// Service id: `mysql`, `mariadb`, or `postgres`.
+        service: String,
+    },
+    /// Create a database.
+    Create {
+        /// Service id.
+        service: String,
+        /// Database name (letters, digits, underscores; must start with a
+        /// letter or underscore).
+        name: String,
+    },
+    /// Drop a database (irreversible).
+    Drop {
+        /// Service id.
+        service: String,
+        /// Database name to drop.
+        name: String,
+    },
+    /// Back a database up to a plain-SQL file.
+    Backup {
+        /// Service id.
+        service: String,
+        /// Database name to dump.
+        name: String,
+        /// Destination file (relative paths resolve against your current directory).
+        path: PathBuf,
+    },
+    /// Restore a database from a plain-SQL file (the database must already exist).
+    Restore {
+        /// Service id.
+        service: String,
+        /// Database name to restore into.
+        name: String,
+        /// Source file to replay (relative paths resolve against your current directory).
+        path: PathBuf,
+    },
+}
+
+/// Action of `kaarrot mail`.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum MailAction {
+    /// List captured emails (newest first).
+    List,
+    /// Show one captured email's headers and body by id.
+    Show {
+        /// The email id (from `kaarrot mail list`).
+        id: String,
+    },
+    /// Delete every captured email.
+    Clear,
+}
+
+/// Action of `kaarrot doctor`.
+#[derive(clap::Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoctorAction {
+    /// Attempt safe, unprivileged repairs (e.g. restart a crashed FPM pool).
+    Fix,
+}
+
+/// Action of `kaarrot php`.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum PhpAction {
+    /// Manage custom PHP extensions (`.so`) loaded in both web (FPM) and CLI.
+    Ext {
+        /// The extension action.
+        #[command(subcommand)]
+        action: PhpExtAction,
+    },
+    /// Manage free-form per-version ini directives (e.g. `xdebug.mode`),
+    /// applied to that version's web (FPM) pool and CLI.
+    Ini {
+        /// The ini directive action.
+        #[command(subcommand)]
+        action: PhpIniAction,
+    },
+    /// Manage per-version FPM pool settings (worker ceiling), applied to that
+    /// version's web (FPM) pool only.
+    Pool {
+        /// The pool setting action.
+        #[command(subcommand)]
+        action: PhpPoolAction,
+    },
+}
+
+/// Action of `kaarrot php pool`.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum PhpPoolAction {
+    /// Set an FPM pool setting for one installed PHP version. The only
+    /// setting is `max_children`, the ceiling on concurrent PHP workers,
+    /// accepted between 1 and 1024 (default 16). The pool is on-demand, so a
+    /// higher ceiling costs nothing while idle.
+    Set {
+        /// PHP version, e.g. `8.3`.
+        version: String,
+        /// Setting name: `max_children`.
+        name: String,
+        /// Setting value, e.g. `32`.
+        value: String,
+    },
+    /// Reset an FPM pool setting for one installed PHP version to its
+    /// built-in default.
+    Unset {
+        /// PHP version, e.g. `8.3`.
+        version: String,
+        /// Setting name: `max_children`.
+        name: String,
+    },
+    /// List per-version settings overrides, custom ini directives, and pool
+    /// settings.
+    List,
+}
+
+/// Action of `kaarrot php ini`.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum PhpIniAction {
+    /// Set an ini directive for one installed PHP version. The name and value
+    /// are shape-validated; whether the directive means anything is up to PHP.
+    Set {
+        /// PHP version, e.g. `8.3`.
+        version: String,
+        /// Directive name, e.g. `xdebug.mode`.
+        name: String,
+        /// Directive value, e.g. `debug`.
+        value: String,
+    },
+    /// Remove an ini directive for one installed PHP version.
+    Unset {
+        /// PHP version, e.g. `8.3`.
+        version: String,
+        /// Directive name, e.g. `xdebug.mode`.
+        name: String,
+    },
+    /// List per-version settings overrides and custom ini directives.
+    List,
+}
+
+/// Action of `kaarrot php ext`.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum PhpExtAction {
+    /// Register a custom extension for a PHP version. The `.so` is load-probed
+    /// against that version before it is saved.
+    Add {
+        /// PHP version, e.g. `8.5`.
+        version: String,
+        /// Absolute path to the `.so`.
+        path: PathBuf,
+        /// Load as a Zend extension (e.g. xdebug / opcache style) rather than a
+        /// plain extension.
+        #[arg(long)]
+        zend: bool,
+        /// Name used to display and remove the extension; defaults to the `.so`
+        /// basename.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Remove a registered extension by name for a version.
+    Remove {
+        /// PHP version, e.g. `8.5`.
+        version: String,
+        /// The extension's registered name.
+        name: String,
+    },
+    /// List registered custom extensions, grouped by version.
+    List,
+}
+
+/// Target of `kaarrot set`.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum SetTarget {
+    /// Set a global PHP ini default applied to every installed version.
+    Php {
+        /// Setting name, e.g. `memory_limit`.
+        setting: String,
+        /// Setting value, e.g. `512M`.
+        value: String,
+        /// Apply only to this installed PHP version (overrides the global
+        /// default for that version).
+        #[arg(long = "only", value_name = "VERSION")]
+        only: Option<String>,
+    },
+}
+
+/// Target of `kaarrot unset`.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum UnsetTarget {
+    /// Reset a global PHP ini default to PHP's built-in value.
+    Php {
+        /// Setting name, e.g. `memory_limit`.
+        setting: String,
+        /// Reset only this version's override; the global default applies
+        /// again.
+        #[arg(long = "only", value_name = "VERSION")]
+        only: Option<String>,
+    },
+}
+
+/// Target of `kaarrot restart`.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum RestartTarget {
+    /// Restart a PHP FPM pool. Omit the version to restart every running pool.
+    Php {
+        /// PHP version, e.g. `8.5`; omit to restart all running pools.
+        version: Option<String>,
+    },
+    /// Restart the daemon itself (briefly interrupts all sites + this command).
+    Daemon,
+}
+
+/// Target of `kaarrot uninstall`.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum UninstallTarget {
+    /// Uninstall a PHP version (removes its files; blocked if in use).
+    Php {
+        /// PHP version, e.g. `8.5`.
+        version: String,
+    },
+    /// Uninstall a dev tool (`composer`, `node`, `bun`, `laravel`, `wp-cli`).
+    Tool {
+        /// Tool id: `composer`, `node`, `bun`, `laravel`, or `wp-cli`.
+        id: String,
+    },
+}
+
+/// Target of `kaarrot install`.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum InstallTarget {
+    /// Install a PHP version (downloads a prebuilt static build).
+    Php {
+        /// PHP version, e.g. `8.5`.
+        version: String,
+        /// Confirm you want an out-of-support legacy version (7.4 / 8.0 / 8.1).
+        /// Required for legacy minors: they get no security support, no code
+        /// coverage (phpcover), and no kaarrot-dumps, and cannot be the default.
+        #[arg(long)]
+        legacy: bool,
+    },
+    /// Install a dev tool (`composer`, `node`, `bun`, `laravel`, `wp-cli`) at
+    /// its latest release.
+    Tool {
+        /// Tool id: `composer`, `node`, `bun`, `laravel`, or `wp-cli`.
+        id: String,
+    },
+}
+
+/// Target of `kaarrot list`.
+#[derive(clap::Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListTarget {
+    /// List installed PHP versions and the global default.
+    Php {
+        /// Poll the distribution now to refresh "update available" status
+        /// (otherwise served from the daemon's cache, no network).
+        #[arg(long)]
+        check: bool,
+        /// List the versions installable from the distribution instead, tagging
+        /// ones already installed. Takes precedence over `--check`.
+        #[arg(long)]
+        available: bool,
+    },
+    /// List the registered parked directory roots (including empty ones, which
+    /// produce no sites and so don't appear in `kaarrot sites`).
+    Parked,
+}
+
+/// Target of `kaarrot update`.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum UpdateTarget {
+    /// Update a PHP version (omit the version to update all installed).
+    Php {
+        /// PHP version, e.g. `8.5`; omit to update every installed version.
+        version: Option<String>,
+    },
+}
+
+/// A single privilege managed by `kaarrot elevate` / `kaarrot unelevate`.
+#[derive(clap::Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElevateTarget {
+    /// Trust the local CA in the OS system store.
+    Trust,
+    /// Route `*.<tld>` queries to kaarrot's DNS responder.
+    Resolver,
+    /// Allow the daemon to bind privileged ports 80/443 (setcap).
+    Ports,
+    /// Install the macOS LAN pf redirect so other devices reach 80/443 (macOS
+    /// only; on Linux this reuses the `ports` setcap grant). Run after
+    /// `kaarrot lan enable`.
+    Lan,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(args).unwrap()
+    }
+
+    /// `kaarrot exec php -v` must work without a `--` separator: the flags after
+    /// the tool belong to the tool, not to kaarrot.
+    #[test]
+    fn exec_captures_hyphenated_tool_args() {
+        let cli = parse(&["kaarrot", "exec", "php", "-v"]);
+        let Command::Exec { site, tool, args } = cli.command else {
+            panic!("expected Exec");
+        };
+        assert_eq!(site, None);
+        assert_eq!(tool, ExecTool::Php);
+        assert_eq!(args, vec!["-v"]);
+    }
+
+    #[test]
+    fn exec_takes_site_before_the_tool() {
+        let cli = parse(&["kaarrot", "exec", "--site", "blog", "composer", "install"]);
+        let Command::Exec { site, tool, args } = cli.command else {
+            panic!("expected Exec");
+        };
+        assert_eq!(site.as_deref(), Some("blog"));
+        assert_eq!(tool, ExecTool::Composer);
+        assert_eq!(args, vec!["install"]);
+    }
+
+    /// A `--json` *after* the tool is the tool's own flag - it must be
+    /// forwarded, not consumed by kaarrot's global one.
+    #[test]
+    fn exec_forwards_a_trailing_json_flag_to_the_tool() {
+        let cli = parse(&["kaarrot", "exec", "composer", "show", "--json"]);
+        assert!(!cli.json, "--json after the tool belongs to the tool");
+        let Command::Exec { args, .. } = cli.command else {
+            panic!("expected Exec");
+        };
+        assert_eq!(args, vec!["show", "--json"]);
+    }
+
+    #[test]
+    fn exec_takes_kaarrots_json_flag_before_the_tool() {
+        let cli = parse(&["kaarrot", "--json", "exec", "php", "-v"]);
+        assert!(cli.json);
+    }
+
+    #[test]
+    fn which_parses_php_with_an_optional_site() {
+        let cli = parse(&["kaarrot", "which", "php"]);
+        let Command::Which { tool, site } = cli.command else {
+            panic!("expected Which");
+        };
+        assert_eq!(tool, WhichTool::Php);
+        assert_eq!(site, None);
+
+        let cli = parse(&["kaarrot", "which", "php", "--site", "blog"]);
+        let Command::Which { site, .. } = cli.command else {
+            panic!("expected Which");
+        };
+        assert_eq!(site.as_deref(), Some("blog"));
+    }
+
+    /// `which` only knows how to report a binary, and Composer is a phar - so
+    /// it must be rejected at parse time rather than answered misleadingly.
+    #[test]
+    fn which_rejects_composer() {
+        assert!(Cli::try_parse_from(["kaarrot", "which", "composer"]).is_err());
+    }
+
+    #[test]
+    fn exec_rejects_an_unknown_tool() {
+        assert!(Cli::try_parse_from(["kaarrot", "exec", "artisan"]).is_err());
+    }
+}

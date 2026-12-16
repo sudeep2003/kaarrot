@@ -1,0 +1,145 @@
+#![allow(clippy::similar_names)]
+
+#[cfg(target_os = "macos")]
+use std::path::Path;
+
+#[cfg(target_os = "macos")]
+use kaarrot_platform::pure::pf_anchor;
+
+use crate::base::error::HelperError;
+#[cfg(target_os = "macos")]
+use crate::base::error::ValidationReason;
+#[cfg(target_os = "macos")]
+use crate::base::ops::{atomic_write, run_command};
+
+#[cfg(target_os = "macos")]
+pub fn install_port_redirect(
+    http_from: u16,
+    http_to: u16,
+    https_from: u16,
+    https_to: u16,
+) -> Result<(), HelperError> {
+    require_nonzero(http_from, "--http-from")?;
+    require_nonzero(http_to, "--http-to")?;
+    require_nonzero(https_from, "--https-from")?;
+    require_nonzero(https_to, "--https-to")?;
+
+    let rules = pf_anchor::compose_anchor_rules(http_from, http_to, https_from, https_to);
+    atomic_write(Path::new(pf_anchor::ANCHOR_PATH), rules.as_bytes(), true)?;
+
+    let original =
+        std::fs::read_to_string(pf_anchor::PF_CONF_PATH).map_err(|source| HelperError::Io {
+            path: pf_anchor::PF_CONF_PATH.into(),
+            source,
+        })?;
+    let updated = pf_anchor::insert_anchor_refs(&original);
+    if updated != original {
+        atomic_write(Path::new(pf_anchor::PF_CONF_PATH), updated.as_bytes(), true)?;
+    }
+
+    if let Err(e) = run_command("pfctl", "/sbin/pfctl", ["-f", pf_anchor::PF_CONF_PATH]) {
+        if updated != original {
+            let _ = atomic_write(
+                Path::new(pf_anchor::PF_CONF_PATH),
+                original.as_bytes(),
+                true,
+            );
+        }
+        return Err(e);
+    }
+    ignore_command_failure(run_command("pfctl", "/sbin/pfctl", ["-e"]));
+
+    let plist = pf_anchor::compose_launchdaemon_plist();
+    atomic_write(Path::new(pf_anchor::PLIST_PATH), plist.as_bytes(), true)?;
+    run_command(
+        "chown",
+        "/usr/sbin/chown",
+        ["root:wheel", pf_anchor::PLIST_PATH],
+    )?;
+    ignore_command_failure(run_command(
+        "launchctl",
+        "/bin/launchctl",
+        ["bootout", "system", pf_anchor::PLIST_PATH],
+    ));
+    run_command(
+        "launchctl",
+        "/bin/launchctl",
+        ["bootstrap", "system", pf_anchor::PLIST_PATH],
+    )?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn uninstall_port_redirect() -> Result<(), HelperError> {
+    ignore_command_failure(run_command(
+        "launchctl",
+        "/bin/launchctl",
+        ["bootout", "system", pf_anchor::PLIST_PATH],
+    ));
+
+    match std::fs::read_to_string(pf_anchor::PF_CONF_PATH) {
+        Ok(pf_conf) => {
+            let cleaned = pf_anchor::remove_anchor_refs(&pf_conf);
+            if cleaned != pf_conf {
+                atomic_write(Path::new(pf_anchor::PF_CONF_PATH), cleaned.as_bytes(), true)?;
+                ignore_command_failure(run_command(
+                    "pfctl",
+                    "/sbin/pfctl",
+                    ["-f", pf_anchor::PF_CONF_PATH],
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(HelperError::Io {
+                path: pf_anchor::PF_CONF_PATH.into(),
+                source,
+            })
+        }
+    }
+
+    remove_if_present(pf_anchor::ANCHOR_PATH)?;
+    remove_if_present(pf_anchor::PLIST_PATH)?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn require_nonzero(port: u16, flag: &'static str) -> Result<(), HelperError> {
+    if port == 0 {
+        return Err(HelperError::Validation {
+            reason: ValidationReason::PortInvalid(flag),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn ignore_command_failure(result: Result<std::process::Output, HelperError>) {
+    let _ = result;
+}
+
+#[cfg(target_os = "macos")]
+fn remove_if_present(path: &str) -> Result<(), HelperError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(HelperError::Io {
+            path: path.into(),
+            source,
+        }),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn install_port_redirect(_: u16, _: u16, _: u16, _: u16) -> Result<(), HelperError> {
+    Err(HelperError::Unsupported {
+        operation: kaarrot_platform::error::ops::INSTALL_PORT_REDIRECT,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn uninstall_port_redirect() -> Result<(), HelperError> {
+    Err(HelperError::Unsupported {
+        operation: kaarrot_platform::error::ops::UNINSTALL_PORT_REDIRECT,
+    })
+}

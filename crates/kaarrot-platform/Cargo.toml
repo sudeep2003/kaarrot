@@ -1,0 +1,35 @@
+[package]
+name = "kaarrot-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+kaarrot-core.workspace = true
+kaarrot-ipc.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+directories.workspace = true
+sysinfo.workspace = true
+rustls.workspace = true
+tempfile.workspace = true
+x509-parser.workspace = true
+sha2.workspace = true
+pem.workspace = true
+hex.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+schannel.workspace = true
+win32job.workspace = true
+winreg = "0.55"
+
+[dev-dependencies]
+time.workspace = true
+
+[lints]
+workspace = true

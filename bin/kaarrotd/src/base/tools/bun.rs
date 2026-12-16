@@ -1,0 +1,181 @@
+use std::io::{Cursor, Read as _};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+
+use serde::Deserialize;
+
+use kaarrot_php::base::{is_safe_member, Downloader};
+use kaarrot_platform::PlatformDirs;
+
+#[cfg(unix)]
+use super::{extract_root_dir, tool_dir};
+use super::{sha_for_asset, stage_and_swap, verify_sha256, Tool, ToolError};
+
+const LATEST_API: &str = "https://api.github.com/repos/oven-sh/bun/releases/latest";
+const RELEASE_BASE: &str = "https://github.com/oven-sh/bun/releases/download";
+
+#[derive(Debug, Deserialize)]
+struct LatestRelease {
+    tag_name: String,
+}
+
+fn host_platform() -> Option<&'static str> {
+    Some(
+        match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("macos", "aarch64") => "darwin-aarch64",
+            ("macos", "x86_64") => "darwin-x64",
+            ("linux", "aarch64") => "linux-aarch64",
+            ("linux", "x86_64") => "linux-x64",
+            ("windows", "x86_64") => "windows-x64",
+            _ => return None,
+        },
+    )
+}
+
+fn display_version(tag: &str) -> &str {
+    tag.strip_prefix("bun-").unwrap_or(tag)
+}
+
+pub async fn install(dirs: &PlatformDirs, dl: &dyn Downloader) -> Result<(), ToolError> {
+    let plat = host_platform().ok_or(ToolError::UnsupportedHost("Bun"))?;
+    let body = dl
+        .download(LATEST_API)
+        .await
+        .map_err(|e| ToolError::Download(format!("bun latest release: {e}")))?;
+    let release: LatestRelease = serde_json::from_slice(&body)
+        .map_err(|e| ToolError::Download(format!("bun release parse: {e}")))?;
+    let tag = release.tag_name;
+    if !tag.starts_with("bun-v") {
+        return Err(ToolError::Download(format!("unexpected bun tag {tag:?}")));
+    }
+
+    let asset = format!("bun-{plat}.zip");
+    let zip_url = format!("{RELEASE_BASE}/{tag}/{asset}");
+    let sums_url = format!("{RELEASE_BASE}/{tag}/SHASUMS256.txt");
+
+    let sums = dl
+        .download(&sums_url)
+        .await
+        .map_err(|e| ToolError::Download(format!("bun SHASUMS256.txt: {e}")))?;
+    let want_sha = sha_for_asset(&String::from_utf8_lossy(&sums), &asset)
+        .ok_or_else(|| ToolError::Download(format!("bun: {asset} not in SHASUMS256.txt")))?;
+
+    let bytes = dl
+        .download(&zip_url)
+        .await
+        .map_err(|e| ToolError::Download(format!("{asset}: {e}")))?;
+    verify_sha256(&bytes, &want_sha, &asset)?;
+
+    let version = display_version(&tag).to_owned();
+    stage_and_swap(dirs, Tool::Bun, &version, |staging| {
+        unpack_zip(&bytes, staging, &asset)
+    })?;
+    tracing::info!(version = %version, "installed Bun");
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn shim_links(dirs: &PlatformDirs) -> Vec<(String, PathBuf)> {
+    let Ok(root) = extract_root_dir(&tool_dir(dirs, Tool::Bun)) else {
+        return Vec::new();
+    };
+    let bin = dirs.data.join("bin");
+    vec![
+        ("bun".to_owned(), root.join("bun")),
+        ("bunx".to_owned(), bin.join("bun")),
+    ]
+}
+
+fn unpack_zip(zip_bytes: &[u8], dest: &Path, label: &str) -> Result<(), ToolError> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| ToolError::Unpack(format!("{label}: {e}")))?;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| ToolError::Unpack(format!("{label}: {e}")))?;
+        let Some(rel) = entry.enclosed_name() else {
+            return Err(ToolError::Unpack(format!(
+                "unsafe archive member {:?}",
+                entry.name()
+            )));
+        };
+        let name = rel.to_string_lossy().into_owned();
+        if !is_safe_member(&name) {
+            return Err(ToolError::Unpack(format!("unsafe archive member {name:?}")));
+        }
+        let out = dest.join(&rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out)
+                .map_err(|e| ToolError::Unpack(format!("{}: {e}", out.display())))?;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| ToolError::Unpack(format!("{}: {e}", parent.display())))?;
+        }
+        let mut buf = Vec::with_capacity(usize::try_from(entry.size()).unwrap_or(0));
+        entry
+            .read_to_end(&mut buf)
+            .map_err(|e| ToolError::Unpack(format!("{name}: {e}")))?;
+        std::fs::write(&out, &buf)
+            .map_err(|e| ToolError::Unpack(format!("{}: {e}", out.display())))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = match entry.unix_mode() {
+                Some(mode) => mode,
+                None if name.ends_with("/bun") || name == "bun" => 0o755,
+                None => 0o644,
+            };
+            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode))
+                .map_err(|e| ToolError::Unpack(format!("{}: {e}", out.display())))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_version_strips_prefix() {
+        assert_eq!(display_version("bun-v1.3.14"), "v1.3.14");
+        assert_eq!(display_version("weird"), "weird");
+    }
+
+    #[test]
+    fn host_platform_known() {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(host_platform().is_some());
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        assert_eq!(host_platform(), Some("windows-x64"));
+        #[cfg(all(target_os = "windows", not(target_arch = "x86_64")))]
+        assert_eq!(host_platform(), None);
+    }
+
+    #[test]
+    fn unpack_zip_extracts_executable_binary() {
+        let mut buf = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(Cursor::new(&mut buf));
+            let opts: zip::write::FileOptions<()> =
+                zip::write::FileOptions::default().unix_permissions(0o755);
+            w.start_file("bun-darwin-aarch64/bun", opts).unwrap();
+            std::io::Write::write_all(&mut w, b"#!fake-bun").unwrap();
+            w.finish().unwrap();
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        unpack_zip(&buf, tmp.path(), "bun.zip").unwrap();
+        let bin = tmp.path().join("bun-darwin-aarch64").join("bun");
+        assert_eq!(std::fs::read(&bin).unwrap(), b"#!fake-bun");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&bin).unwrap().permissions().mode();
+            assert_eq!(mode & 0o111, 0o111, "bun should be executable");
+        }
+    }
+}

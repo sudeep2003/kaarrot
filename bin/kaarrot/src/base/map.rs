@@ -1,0 +1,4392 @@
+use std::fmt::Write as _;
+
+use kaarrot_core::domain::{PhpVersion, Site, SiteKind};
+use kaarrot_ipc::base::{
+    Channel, CloudflaredStatus, Diagnosis, FixReport, PhpPoolStatus, PoolRunState, PortStatus,
+    Request, Response, ServiceAvailability, ServiceRunState, ServiceStatus, Severity, SiteEntry,
+    StatusReport, ToolStatus, TunnelInfo, TunnelRunState, UpdateSource,
+};
+
+use crate::base::cli::{Command, DbAction, MailAction, ServiceAction, TunnelAction};
+use crate::base::error::ClientError;
+
+#[allow(clippy::too_many_lines)]
+pub fn to_request(cmd: &Command) -> Result<Request, ClientError> {
+    Ok(match cmd {
+        Command::Ping => Request::Ping,
+        Command::Sites => Request::ListSites,
+        Command::Park { path } => Request::Park { path: path.clone() },
+        Command::Unlink { name } => {
+            validate_name(name)?;
+            Request::Unlink { name: name.clone() }
+        }
+        Command::Unpark { path } => Request::Unpark {
+            path: path.to_string_lossy().into_owned(),
+        },
+        Command::Use {
+            first,
+            version: None,
+        } => {
+            let version = parse_php(first)?;
+            if version.is_legacy() {
+                return Err(ClientError::Usage(format!(
+                    "PHP {version} is an out-of-support legacy version and cannot be the global \
+                     default (`kaarrot use`). It can still serve individual sites (`kaarrot use <site> \
+                     {version}`) and run via `php{version}`."
+                )));
+            }
+            Request::SetDefaultPhp { version }
+        }
+        Command::Use {
+            first,
+            version: Some(version),
+        } => {
+            validate_name(first)?;
+            Request::SetPhp {
+                name: first.clone(),
+                version: parse_php(version)?,
+            }
+        }
+        Command::Set {
+            target:
+                crate::base::cli::SetTarget::Php {
+                    setting,
+                    value,
+                    only,
+                },
+        } => {
+            validate_php_setting(setting, Some(value))?;
+            let settings = std::collections::BTreeMap::from([(setting.clone(), value.clone())]);
+            match only {
+                Some(v) => Request::SetPhpVersionSettings {
+                    version: parse_php(v)?,
+                    settings,
+                },
+                None => Request::SetPhpSettings { settings },
+            }
+        }
+        Command::Unset {
+            target: crate::base::cli::UnsetTarget::Php { setting, only },
+        } => {
+            validate_php_setting(setting, None)?;
+            let settings = std::collections::BTreeMap::from([(setting.clone(), String::new())]);
+            match only {
+                Some(v) => Request::SetPhpVersionSettings {
+                    version: parse_php(v)?,
+                    settings,
+                },
+                None => Request::SetPhpSettings { settings },
+            }
+        }
+        Command::Php {
+            action: crate::base::cli::PhpAction::Ext { action },
+        } => php_ext_to_request(action)?,
+        Command::Php {
+            action: crate::base::cli::PhpAction::Ini { action },
+        } => php_ini_to_request(action)?,
+        Command::Php {
+            action: crate::base::cli::PhpAction::Pool { action },
+        } => php_pool_to_request(action)?,
+        Command::Install {
+            target: crate::base::cli::InstallTarget::Php { version, legacy },
+        } => {
+            let parsed = parse_php(version)?;
+            if parsed.is_legacy() && !*legacy {
+                return Err(ClientError::Usage(format!(
+                    "PHP {parsed} is an out-of-support legacy version. It may contain unpatched \
+                     security vulnerabilities, has no code coverage (phpcover) and no kaarrot-dumps, \
+                     and cannot be set as the default. Re-run with `--legacy` to install it \
+                     anyway: `kaarrot install php {parsed} --legacy`."
+                )));
+            }
+            Request::InstallPhp {
+                version: parsed,
+                confirm_legacy: *legacy,
+            }
+        }
+        Command::Install {
+            target: crate::base::cli::InstallTarget::Tool { id },
+        } => Request::InstallTool { tool: id.clone() },
+        Command::Restart {
+            target: crate::base::cli::RestartTarget::Php { version },
+        } => match version {
+            Some(v) => Request::RestartPhp {
+                version: parse_php(v)?,
+            },
+            None => Request::RestartAllPhp,
+        },
+        Command::Restart {
+            target: crate::base::cli::RestartTarget::Daemon,
+        } => Request::RestartDaemon,
+        Command::Uninstall {
+            target: Some(crate::base::cli::UninstallTarget::Php { version }),
+            ..
+        } => Request::UninstallPhp {
+            version: parse_php(version)?,
+        },
+        Command::Uninstall {
+            target: Some(crate::base::cli::UninstallTarget::Tool { id }),
+            ..
+        } => Request::UninstallTool { tool: id.clone() },
+        Command::Uninstall { target: None, .. } => {
+            return Err(ClientError::Usage(
+                "full uninstall is handled locally, not over IPC".to_owned(),
+            ));
+        }
+        Command::Tools => Request::ListTools,
+        Command::List {
+            target: crate::base::cli::ListTarget::Php { check, available },
+        } => {
+            if *available {
+                Request::AvailablePhp
+            } else if *check {
+                Request::CheckPhpUpdates
+            } else {
+                Request::ListPhp
+            }
+        }
+        Command::List {
+            target: crate::base::cli::ListTarget::Parked,
+        } => Request::ListParked,
+        Command::Update {
+            target: Some(crate::base::cli::UpdateTarget::Php { version }),
+            yes,
+            edge,
+            stable,
+            force,
+        } => {
+            if *yes || *edge || *stable || *force {
+                return Err(ClientError::Usage(
+                    "--yes/--edge/--stable/--force apply to `kaarrot update` (no subcommand); \
+                     `kaarrot update php` takes none of them"
+                        .to_owned(),
+                ));
+            }
+            Request::UpdatePhp {
+                version: version.as_deref().map(parse_php).transpose()?,
+            }
+        }
+        Command::Update {
+            target: None,
+            edge,
+            stable,
+            ..
+        } => Request::CheckUpdate {
+            channel: channel_from_flags(*edge, *stable),
+        },
+        Command::Services => Request::ListServices,
+        Command::Service { action } => service_override_to_request(action)?,
+        Command::Domain { action } => domain_request(action)?,
+        Command::Proxy { action } => proxy_request(action)?,
+        Command::Route { action } => route_request(action)?,
+        Command::Tunnel { action } => tunnel_request(action),
+        Command::Db { action } => db_request(action),
+        Command::Mail { action } => match action {
+            MailAction::List => Request::ListMails,
+            MailAction::Show { id } => Request::GetMail { id: id.clone() },
+            MailAction::Clear => Request::ClearMails,
+        },
+        Command::Status
+        | Command::Lan {
+            action: crate::base::cli::LanAction::Status,
+        } => Request::Status,
+        Command::Doctor { action: None } => Request::Diagnose,
+        Command::Doctor {
+            action: Some(crate::base::cli::DoctorAction::Fix),
+        } => Request::DoctorFix,
+        Command::Secure { name } => {
+            validate_name(name)?;
+            Request::SetSecure {
+                name: name.clone(),
+                secure: true,
+            }
+        }
+        Command::Unsecure { name } => {
+            validate_name(name)?;
+            Request::SetSecure {
+                name: name.clone(),
+                secure: false,
+            }
+        }
+        Command::Root { name, path, auto } => {
+            validate_name(name)?;
+            Request::SetWebRoot {
+                name: name.clone(),
+                path: if *auto { None } else { path.clone() },
+            }
+        }
+        Command::FrontController { name, state } => {
+            validate_name(name)?;
+            Request::SetFrontController {
+                name: name.clone(),
+                enabled: state.is_on(),
+            }
+        }
+        Command::Elevate { .. } | Command::Unelevate { .. } => {
+            return Err(ClientError::Usage(
+                "elevate/unelevate are handled locally, not over IPC".to_owned(),
+            ));
+        }
+        Command::Path { .. } => {
+            return Err(ClientError::Usage(
+                "path is handled locally, not over IPC".to_owned(),
+            ));
+        }
+        Command::Coverage { .. } => {
+            return Err(ClientError::Usage(
+                "coverage is handled locally, not over IPC".to_owned(),
+            ));
+        }
+        Command::Exec { .. } => {
+            return Err(ClientError::Usage(
+                "exec is handled locally, not over IPC".to_owned(),
+            ));
+        }
+        Command::Which { .. } => {
+            return Err(ClientError::Usage(
+                "which is handled locally, not over IPC".to_owned(),
+            ));
+        }
+        Command::Mcp => {
+            return Err(ClientError::Usage(
+                "mcp runs its own protocol loop, not a single IPC exchange".to_owned(),
+            ));
+        }
+        Command::Link { .. } => {
+            return Err(ClientError::Usage(
+                "link is handled locally, not over IPC".to_owned(),
+            ));
+        }
+        Command::Lan {
+            action: crate::base::cli::LanAction::Enable,
+        } => Request::SetLanEnabled { enabled: true },
+        Command::Lan {
+            action: crate::base::cli::LanAction::Disable,
+        } => Request::SetLanEnabled { enabled: false },
+        Command::RemoteSetup => Request::MintRemoteSetupCode,
+    })
+}
+
+fn service_request(action: &ServiceAction) -> Request {
+    match action {
+        ServiceAction::Available => Request::AvailableServices,
+        ServiceAction::Install { service, version } => Request::InstallService {
+            service: service.clone(),
+            version: version.clone(),
+        },
+        ServiceAction::ChangeVersion { service, version } => Request::ChangeServiceVersion {
+            service: service.clone(),
+            version: version.clone(),
+        },
+        ServiceAction::Uninstall {
+            service,
+            version,
+            purge,
+        } => Request::UninstallService {
+            service: service.clone(),
+            version: version.clone(),
+            purge: *purge,
+        },
+        ServiceAction::Start { service } => Request::StartService {
+            service: service.clone(),
+        },
+        ServiceAction::Stop { service } => Request::StopService {
+            service: service.clone(),
+        },
+        ServiceAction::Restart { service } => Request::RestartService {
+            service: service.clone(),
+        },
+        ServiceAction::SetPort { service, port } => Request::SetServicePort {
+            service: service.clone(),
+            port: *port,
+        },
+        ServiceAction::Logs { service, lines } => Request::ServiceLogs {
+            service: service.clone(),
+            lines: *lines,
+        },
+        ServiceAction::Add {
+            type_id,
+            site,
+            port,
+            version,
+            autostart,
+        } => Request::AddService {
+            type_id: type_id.clone(),
+            site: site.clone(),
+            port: *port,
+            version: version.clone(),
+            autostart: autostart.map(super::cli::OnOff::is_on),
+        },
+        ServiceAction::Remove { service, purge } => Request::RemoveService {
+            service: service.clone(),
+            purge: *purge,
+        },
+        ServiceAction::SetAutostart { service, state } => Request::SetServiceAutostart {
+            service: service.clone(),
+            enabled: state.is_on(),
+        },
+        ServiceAction::SetSite { service, site } => Request::SetServiceSite {
+            service: service.clone(),
+            site: site.clone(),
+        },
+        ServiceAction::Set {
+            service,
+            key,
+            value,
+        } => Request::SetServiceOverrides {
+            service: service.clone(),
+            overrides: std::collections::BTreeMap::from([(key.clone(), value.clone())]),
+        },
+        ServiceAction::Unset { service, key } => Request::SetServiceOverrides {
+            service: service.clone(),
+            overrides: std::collections::BTreeMap::from([(key.clone(), String::new())]),
+        },
+        ServiceAction::Overrides { service } => Request::ServiceOverrides {
+            service: service.clone(),
+        },
+    }
+}
+
+fn service_override_to_request(action: &ServiceAction) -> Result<Request, ClientError> {
+    let (service, key, value) = match action {
+        ServiceAction::Set {
+            service,
+            key,
+            value,
+        } => (service, key, Some(value.as_str())),
+        ServiceAction::Unset { service, key } => (service, key, None),
+        other => return Ok(service_request(other)),
+    };
+    let type_id = service
+        .split_once(':')
+        .map_or(service.as_str(), |(ty, _)| ty);
+    let Some(dialect) = kaarrot_core::domain::service_directives::dialect_for(type_id) else {
+        return Err(ClientError::Usage(format!(
+            "{service} does not support configuration overrides"
+        )));
+    };
+    kaarrot_core::domain::service_directives::validate_name(key)
+        .map_err(|e| ClientError::Usage(e.to_string()))?;
+    if let Some(hint) = kaarrot_core::domain::service_directives::reserved(dialect, key) {
+        return Err(ClientError::Usage(format!(
+            "{key} is managed by Kaarrot: {hint}"
+        )));
+    }
+    if let Some(v) = value {
+        kaarrot_core::domain::service_directives::validate_value(dialect, v)
+            .map_err(|e| ClientError::Usage(e.to_string()))?;
+    }
+    Ok(service_request(action))
+}
+
+fn domain_request(action: &crate::base::cli::DomainAction) -> Result<Request, ClientError> {
+    use crate::base::cli::DomainAction;
+    Ok(match action {
+        DomainAction::List { .. } => {
+            return Err(ClientError::Usage(
+                "domain list is handled locally, not over IPC".to_owned(),
+            ));
+        }
+        DomainAction::Add { site, domain } => {
+            validate_target_name(site)?;
+            validate_domain(domain)?;
+            Request::AddDomain {
+                name: site.clone(),
+                domain: domain.clone(),
+            }
+        }
+        DomainAction::Remove { site, domain } => {
+            validate_target_name(site)?;
+            validate_domain(domain)?;
+            Request::RemoveDomain {
+                name: site.clone(),
+                domain: domain.clone(),
+            }
+        }
+        DomainAction::Primary { site, domain } => {
+            validate_target_name(site)?;
+            validate_domain(domain)?;
+            Request::SetPrimaryDomain {
+                name: site.clone(),
+                domain: domain.clone(),
+            }
+        }
+        DomainAction::Reset { site } => {
+            validate_target_name(site)?;
+            Request::ResetDomains { name: site.clone() }
+        }
+    })
+}
+
+fn proxy_request(action: &crate::base::cli::ProxyAction) -> Result<Request, ClientError> {
+    use crate::base::cli::ProxyAction;
+    Ok(match action {
+        ProxyAction::List => Request::ListProxies,
+        ProxyAction::Add {
+            first,
+            second,
+            third,
+        } => {
+            if let Some(url) = third {
+                validate_name(first)?;
+                validate_prefix(second)?;
+                Request::AddProxyRule {
+                    site: first.clone(),
+                    prefix: second.clone(),
+                    url: url.clone(),
+                }
+            } else {
+                validate_target_name(first)?;
+                Request::AddProxy {
+                    name: first.clone(),
+                    url: second.clone(),
+                }
+            }
+        }
+        ProxyAction::Remove { target, prefix } => {
+            if let Some(prefix) = prefix {
+                validate_name(target)?;
+                validate_prefix(prefix)?;
+                Request::RemoveProxyRule {
+                    site: target.clone(),
+                    prefix: prefix.clone(),
+                }
+            } else {
+                validate_target_name(target)?;
+                Request::RemoveProxy {
+                    name: target.clone(),
+                }
+            }
+        }
+    })
+}
+
+fn route_request(action: &crate::base::cli::RouteAction) -> Result<Request, ClientError> {
+    use crate::base::cli::RouteAction;
+    Ok(match action {
+        RouteAction::List { .. } => Request::ListRoutes,
+        RouteAction::Add {
+            site,
+            prefix,
+            target,
+        } => {
+            validate_name(site)?;
+            validate_prefix(prefix)?;
+            Request::AddRouteRule {
+                site: site.clone(),
+                prefix: prefix.clone(),
+                target: target.clone(),
+            }
+        }
+        RouteAction::Remove { site, prefix } => {
+            validate_name(site)?;
+            validate_prefix(prefix)?;
+            Request::RemoveRouteRule {
+                site: site.clone(),
+                prefix: prefix.clone(),
+            }
+        }
+    })
+}
+
+fn validate_prefix(prefix: &str) -> Result<(), ClientError> {
+    if !prefix.starts_with('/') {
+        return Err(ClientError::Usage(format!(
+            "invalid path prefix {prefix:?}: must begin with '/'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_domain(domain: &str) -> Result<(), ClientError> {
+    let bad = |msg: &str| ClientError::Usage(format!("invalid domain {domain:?}: {msg}"));
+    if domain.is_empty() {
+        return Err(bad("must not be empty"));
+    }
+    let lowered = domain.to_ascii_lowercase();
+    let trimmed = lowered.strip_suffix('.').unwrap_or(&lowered);
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    if labels.len() < 2 {
+        return Err(bad("must be a full domain including the TLD"));
+    }
+    for (i, label) in labels.iter().enumerate() {
+        if label.is_empty() {
+            return Err(bad("contains an empty label"));
+        }
+        if *label == "*" {
+            if i != 0 {
+                return Err(bad("'*' is only allowed as the leftmost label"));
+            }
+            continue;
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(bad("labels may only contain [a-z0-9-] (or a leading '*')"));
+        }
+    }
+    Ok(())
+}
+
+fn tunnel_request(action: &TunnelAction) -> Request {
+    match action {
+        TunnelAction::Install => Request::InstallCloudflaredStreamed,
+        TunnelAction::Share { site } => Request::StartQuickTunnel { site: site.clone() },
+        TunnelAction::Stop { site } => Request::StopTunnel { site: site.clone() },
+        TunnelAction::Status => Request::TunnelStatus,
+        TunnelAction::Login => Request::CloudflaredLogin,
+        TunnelAction::Create { name } => Request::CreateNamedTunnel { name: name.clone() },
+        TunnelAction::Delete { name } => Request::DeleteNamedTunnel { name: name.clone() },
+        TunnelAction::List => Request::ListNamedTunnels,
+        TunnelAction::Route { tunnel, hostname } => Request::RouteTunnelDns {
+            tunnel: tunnel.clone(),
+            hostname: hostname.clone(),
+        },
+        TunnelAction::SetHost {
+            site,
+            hostname,
+            clear,
+        } => Request::SetSiteTunnel {
+            site: site.clone(),
+            hostname: if *clear { None } else { hostname.clone() },
+        },
+        TunnelAction::Publish => Request::StartNamedTunnel,
+        TunnelAction::Unpublish => Request::StopNamedTunnel,
+    }
+}
+
+fn db_request(action: &DbAction) -> Request {
+    match action {
+        DbAction::List { service } => Request::ListDatabases {
+            service: service.clone(),
+        },
+        DbAction::Create { service, name } => Request::CreateDatabase {
+            service: service.clone(),
+            name: name.clone(),
+        },
+        DbAction::Drop { service, name } => Request::DropDatabase {
+            service: service.clone(),
+            name: name.clone(),
+        },
+        DbAction::Backup {
+            service,
+            name,
+            path,
+        } => Request::BackupDatabase {
+            service: service.clone(),
+            name: name.clone(),
+            path: path.clone(),
+        },
+        DbAction::Restore {
+            service,
+            name,
+            path,
+        } => Request::RestoreDatabase {
+            service: service.clone(),
+            name: name.clone(),
+            path: path.clone(),
+        },
+    }
+}
+
+fn parse_php(s: &str) -> Result<PhpVersion, ClientError> {
+    s.parse::<PhpVersion>()
+        .map_err(|e| ClientError::Usage(format!("invalid PHP version {s:?}: {e}")))
+}
+
+fn php_ext_to_request(action: &crate::base::cli::PhpExtAction) -> Result<Request, ClientError> {
+    use crate::base::cli::PhpExtAction;
+    Ok(match action {
+        PhpExtAction::Add {
+            version,
+            path,
+            zend,
+            name,
+        } => {
+            let v = parse_php(version)?;
+            let path_str = path
+                .to_str()
+                .ok_or_else(|| ClientError::Usage("extension path must be valid UTF-8".to_owned()))?
+                .to_owned();
+            let derived = name
+                .clone()
+                .or_else(|| kaarrot_core::domain::php_extensions::default_name_from_path(&path_str))
+                .unwrap_or_default();
+            kaarrot_core::domain::php_extensions::validate_entry(&derived, &path_str, *zend)
+                .map_err(|e| ClientError::Usage(e.to_string()))?;
+            Request::AddPhpExtension {
+                version: v,
+                path: path_str,
+                name: name.clone(),
+                zend: *zend,
+            }
+        }
+        PhpExtAction::Remove { version, name } => Request::RemovePhpExtension {
+            version: parse_php(version)?,
+            name: name.clone(),
+        },
+        PhpExtAction::List => Request::ListPhpExtensions,
+    })
+}
+
+fn php_ini_to_request(action: &crate::base::cli::PhpIniAction) -> Result<Request, ClientError> {
+    use crate::base::cli::PhpIniAction;
+    let validate_directive = |name: &str, value: Option<&str>| -> Result<(), ClientError> {
+        kaarrot_core::domain::php_directives::validate_name(name)
+            .map_err(|e| ClientError::Usage(e.to_string()))?;
+        if let Some(hint) = kaarrot_core::domain::php_directives::reserved(name) {
+            return Err(ClientError::Usage(format!(
+                "{name} is managed by Kaarrot: {hint}"
+            )));
+        }
+        if let Some(v) = value {
+            kaarrot_core::domain::php_directives::validate_value(v)
+                .map_err(|e| ClientError::Usage(e.to_string()))?;
+        }
+        Ok(())
+    };
+    Ok(match action {
+        PhpIniAction::Set {
+            version,
+            name,
+            value,
+        } => {
+            let v = parse_php(version)?;
+            validate_directive(name, Some(value))?;
+            Request::SetPhpDirectives {
+                version: v,
+                directives: std::collections::BTreeMap::from([(name.clone(), value.clone())]),
+            }
+        }
+        PhpIniAction::Unset { version, name } => {
+            let v = parse_php(version)?;
+            validate_directive(name, None)?;
+            Request::SetPhpDirectives {
+                version: v,
+                directives: std::collections::BTreeMap::from([(name.clone(), String::new())]),
+            }
+        }
+        PhpIniAction::List => Request::ListPhp,
+    })
+}
+
+fn php_pool_to_request(action: &crate::base::cli::PhpPoolAction) -> Result<Request, ClientError> {
+    use crate::base::cli::PhpPoolAction;
+    Ok(match action {
+        PhpPoolAction::Set {
+            version,
+            name,
+            value,
+        } => {
+            let v = parse_php(version)?;
+            kaarrot_core::domain::php_pool::validate_name(name)
+                .map_err(|e| ClientError::Usage(e.to_string()))?;
+            kaarrot_core::domain::php_pool::validate_value(value)
+                .map_err(|e| ClientError::Usage(e.to_string()))?;
+            Request::SetPhpPoolSettings {
+                version: v,
+                settings: std::collections::BTreeMap::from([(name.clone(), value.clone())]),
+            }
+        }
+        PhpPoolAction::Unset { version, name } => {
+            let v = parse_php(version)?;
+            kaarrot_core::domain::php_pool::validate_name(name)
+                .map_err(|e| ClientError::Usage(e.to_string()))?;
+            Request::SetPhpPoolSettings {
+                version: v,
+                settings: std::collections::BTreeMap::from([(name.clone(), String::new())]),
+            }
+        }
+        PhpPoolAction::List => Request::ListPhp,
+    })
+}
+
+#[must_use]
+pub fn channel_from_flags(edge: bool, stable: bool) -> Option<Channel> {
+    if edge {
+        Some(Channel::Edge)
+    } else if stable {
+        Some(Channel::Stable)
+    } else {
+        None
+    }
+}
+
+#[must_use]
+pub fn site_domains(entry: &SiteEntry, tld: &str) -> (String, Vec<String>) {
+    let default = format!("{}.{tld}", entry.site.name());
+    let primary = entry
+        .primary_domain
+        .clone()
+        .unwrap_or_else(|| default.clone());
+    let domains = if entry.domains.is_empty() {
+        vec![default]
+    } else {
+        entry.domains.clone()
+    };
+    (primary, domains)
+}
+
+#[must_use]
+pub fn render_domains(
+    sites: &[SiteEntry],
+    tld: &str,
+    filter: Option<&str>,
+    json: bool,
+) -> Rendered {
+    let selected: Vec<&SiteEntry> = match filter {
+        Some(f) => {
+            let f = f.to_ascii_lowercase();
+            sites.iter().filter(|e| e.site.name() == f).collect()
+        }
+        None => sites.iter().collect(),
+    };
+
+    if let Some(f) = filter {
+        if selected.is_empty() {
+            return Rendered::err(format!(
+                "no site named {f:?} (a proxy's domains are listed by `kaarrot proxy list`)"
+            ));
+        }
+    }
+
+    if json {
+        let items: Vec<_> = selected
+            .iter()
+            .map(|e| {
+                let (primary, domains) = site_domains(e, tld);
+                serde_json::json!({
+                    "name": e.site.name(),
+                    "primary": primary,
+                    "domains": domains,
+                    "apex_shadowed_by": e.apex_shadowed_by,
+                })
+            })
+            .collect();
+        let body = serde_json::to_string(&serde_json::json!({ "domains": items }))
+            .unwrap_or_else(|_| "{\"domains\":[]}".to_owned());
+        return Rendered::ok(body);
+    }
+
+    if selected.is_empty() {
+        return Rendered::ok("No sites yet.".to_owned());
+    }
+    let mut out = String::new();
+    for e in selected {
+        let (primary, domains) = site_domains(e, tld);
+        let list = domains
+            .iter()
+            .map(|d| {
+                if *d == primary {
+                    format!("{d} (primary)")
+                } else {
+                    d.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = write!(out, "{}: {list}", e.site.name());
+        if let Some(by) = &e.apex_shadowed_by {
+            let _ = write!(out, "  [apex shadowed by {by}]");
+        }
+        out.push('\n');
+    }
+    if out.ends_with('\n') {
+        out.pop();
+    }
+    Rendered::ok(out)
+}
+
+fn channel_str(c: Channel) -> &'static str {
+    match c {
+        Channel::Edge => "edge",
+        _ => "stable",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_update_status(
+    current: &str,
+    latest_stable: Option<&str>,
+    latest_edge: Option<&str>,
+    channel: Channel,
+    available: bool,
+    target: Option<&str>,
+    ahead_of_stable: bool,
+    source: UpdateSource,
+) -> String {
+    let unknown = "unknown";
+    let mut out = String::new();
+    let _ = writeln!(out, "Current:       {current}");
+    let _ = writeln!(out, "Latest stable: {}", latest_stable.unwrap_or(unknown));
+    let _ = writeln!(out, "Latest edge:   {}", latest_edge.unwrap_or(unknown));
+    let _ = writeln!(out, "Channel:       {}", channel_str(channel));
+    let status = match (available, target) {
+        (true, Some(t)) => format!("update available: {t}"),
+        _ if ahead_of_stable => "up to date (on a pre-release ahead of stable)".to_owned(),
+        _ => "up to date".to_owned(),
+    };
+    let _ = writeln!(out, "Status:        {status}");
+    let src = match source {
+        UpdateSource::Cached => "cached (offline - last known values)",
+        _ => "live",
+    };
+    let _ = write!(out, "Source:        {src}");
+    out
+}
+
+fn validate_php_setting(setting: &str, value: Option<&str>) -> Result<(), ClientError> {
+    if !kaarrot_core::domain::php_settings::is_supported(setting) {
+        return Err(ClientError::Usage(format!(
+            "unknown PHP setting {setting:?}; supported: {}",
+            kaarrot_core::domain::php_settings::supported_names().join(", ")
+        )));
+    }
+    if let Some(v) = value {
+        kaarrot_core::domain::php_settings::validate_value(setting, v)
+            .map_err(|e| ClientError::Usage(e.to_string()))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_name(name: &str) -> Result<(), ClientError> {
+    Site::linked(name, "/", PhpVersion::new(8, 3))
+        .map(|_| ())
+        .map_err(|e| ClientError::Usage(format!("invalid site name {name:?}: {e}")))
+}
+
+pub(crate) fn validate_target_name(name: &str) -> Result<(), ClientError> {
+    kaarrot_core::domain::validate_proxy_name(name)
+        .map(|_| ())
+        .map_err(|e| ClientError::Usage(format!("invalid site or proxy name {name:?}: {e}")))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rendered {
+    pub stdout: String,
+    pub stderr: String,
+    pub code: u8,
+}
+
+impl Rendered {
+    fn ok(stdout: String) -> Self {
+        Self {
+            stdout,
+            stderr: String::new(),
+            code: 0,
+        }
+    }
+
+    fn err(stderr: String) -> Self {
+        Self {
+            stdout: String::new(),
+            stderr,
+            code: 1,
+        }
+    }
+}
+
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn render(resp: &Response, json: bool) -> Rendered {
+    let code = doctor_exit_code(resp);
+    if json {
+        let body = serde_json::to_string_pretty(resp)
+            .unwrap_or_else(|e| format!("{{\"error\":\"serialize failed: {e}\"}}"));
+        return Rendered {
+            stdout: body,
+            stderr: String::new(),
+            code,
+        };
+    }
+    match resp {
+        Response::Pong => Rendered::ok("pong".to_owned()),
+        Response::Ok => Rendered::ok("ok".to_owned()),
+        Response::Sites { sites } => Rendered::ok(format_sites(sites)),
+        Response::Parked { paths } => Rendered::ok(format_parked(paths)),
+        Response::PhpVersions {
+            installed,
+            default,
+            updates,
+            settings,
+            version_settings,
+            directives,
+            pool,
+        } => Rendered::ok(format_php_versions(
+            installed,
+            *default,
+            updates,
+            settings,
+            version_settings,
+            directives,
+            pool,
+        )),
+        Response::AvailablePhp {
+            available,
+            installed,
+            legacy,
+        } => Rendered::ok(format_available_php(available, installed, legacy)),
+        Response::PhpExtensions { by_version } => Rendered::ok(format_php_extensions(by_version)),
+        Response::Error { code: c, message } => Rendered::err(format!("error ({c:?}): {message}")),
+        Response::RemoteSetup {
+            code: _,
+            url,
+            script_sha256,
+            expires_in_secs,
+        } => Rendered::ok(format_remote_setup(url, script_sha256, *expires_in_secs)),
+        Response::Status { report } => Rendered {
+            stdout: format_status(report),
+            stderr: String::new(),
+            code,
+        },
+        Response::Diagnoses { items } => Rendered {
+            stdout: format_doctor(items),
+            stderr: String::new(),
+            code,
+        },
+        Response::DoctorFix { report } => Rendered {
+            stdout: format_fix(report),
+            stderr: String::new(),
+            code,
+        },
+        Response::Services { services } => Rendered::ok(format_services(services)),
+        Response::AvailableServices { services } => {
+            Rendered::ok(format_available_services(services))
+        }
+        Response::AddableServices { types } => Rendered::ok(
+            types
+                .iter()
+                .map(|t| {
+                    let installed = if t.already_installed {
+                        " (installed)"
+                    } else {
+                        ""
+                    };
+                    format!("{} - {}{installed}", t.type_id, t.display_name)
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        Response::ServiceInstanceId { id } => Rendered::ok(id.clone()),
+        Response::ServiceLogs { lines } => Rendered::ok(if lines.is_empty() {
+            "no log output".to_owned()
+        } else {
+            lines.join("\n")
+        }),
+        Response::ServiceOverrides { overrides } => Rendered::ok(if overrides.is_empty() {
+            "no overrides".to_owned()
+        } else {
+            overrides
+                .iter()
+                .map(|(k, v)| format!("{k} = {v}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }),
+        Response::Databases { databases } => Rendered::ok(if databases.is_empty() {
+            "no databases".to_owned()
+        } else {
+            databases
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }),
+        Response::Mails { mails } => Rendered::ok(format_mails(mails)),
+        Response::Mail { mail } => Rendered::ok(format_mail(mail)),
+        Response::Tools { tools } => Rendered::ok(format_tools(tools)),
+        Response::Tunnels {
+            tunnels,
+            cloudflared,
+        } => Rendered::ok(format_tunnels(tunnels, cloudflared)),
+        Response::NamedTunnels {
+            tunnels,
+            sites,
+            zone,
+        } => Rendered::ok(format_named_tunnels(tunnels, sites, zone.as_deref())),
+        Response::UpdateStatus {
+            current,
+            latest_stable,
+            latest_edge,
+            channel,
+            available,
+            target,
+            ahead_of_stable,
+            source,
+            checked_at_epoch: _,
+        } => Rendered::ok(format_update_status(
+            current,
+            latest_stable.as_deref(),
+            latest_edge.as_deref(),
+            *channel,
+            *available,
+            target.as_deref(),
+            *ahead_of_stable,
+            *source,
+        )),
+        Response::Proxies { proxies, rules } => Rendered::ok(format_proxies(proxies, rules)),
+        Response::Routes { rules } => Rendered::ok(format_routes(rules, None)),
+        _ => Rendered::err("unexpected response from daemon".to_owned()),
+    }
+}
+
+#[must_use]
+pub fn render_routes(
+    rules: &[kaarrot_ipc::base::RouteRuleEntry],
+    filter: Option<&str>,
+    json: bool,
+) -> Rendered {
+    if json {
+        let selected: Vec<&kaarrot_ipc::base::RouteRuleEntry> = select_routes(rules, filter);
+        let body = serde_json::to_string_pretty(&selected)
+            .unwrap_or_else(|e| format!("{{\"error\":\"serialize failed: {e}\"}}"));
+        return Rendered::ok(body);
+    }
+    Rendered::ok(format_routes(rules, filter))
+}
+
+fn select_routes<'a>(
+    rules: &'a [kaarrot_ipc::base::RouteRuleEntry],
+    filter: Option<&str>,
+) -> Vec<&'a kaarrot_ipc::base::RouteRuleEntry> {
+    match filter {
+        Some(f) => {
+            let f = f.to_ascii_lowercase();
+            rules.iter().filter(|r| r.site == f).collect()
+        }
+        None => rules.iter().collect(),
+    }
+}
+
+fn format_proxies(proxies: &[kaarrot_ipc::base::ProxyEntry], rules: &[kaarrot_ipc::base::ProxyRuleEntry]) -> String {
+    use std::fmt::Write as _;
+    if proxies.is_empty() && rules.is_empty() {
+        return "no proxies configured".to_owned();
+    }
+    let mut out = String::new();
+    if !proxies.is_empty() {
+        out.push_str("Whole-host proxies:\n");
+        for p in proxies {
+            let scheme = if p.secure { "https" } else { "http" };
+            let _ = writeln!(out, "  {} ({scheme}) -> {}", p.name, p.target);
+            if !p.domains.is_empty() {
+                let _ = writeln!(out, "    domains: {}", format_proxy_domains(p));
+            }
+        }
+    }
+    if !rules.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("Path rules:\n");
+        for r in rules {
+            let _ = writeln!(out, "  {} {} -> {}", r.site, r.prefix, r.target);
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+fn format_proxy_domains(proxy: &kaarrot_ipc::base::ProxyEntry) -> String {
+    proxy
+        .domains
+        .iter()
+        .map(|d| {
+            if proxy.primary_domain.as_ref() == Some(d) {
+                format!("{d} (primary)")
+            } else {
+                d.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_routes(rules: &[kaarrot_ipc::base::RouteRuleEntry], filter: Option<&str>) -> String {
+    use std::fmt::Write as _;
+    let selected = select_routes(rules, filter);
+    if selected.is_empty() {
+        return match filter {
+            Some(site) => format!("no routing rules configured for {site}"),
+            None => "no routing rules configured".to_owned(),
+        };
+    }
+    let mut out = String::from("Routing rules:\n");
+    for r in selected {
+        let _ = writeln!(out, "  {} {} -> {}", r.site, r.prefix, r.target);
+    }
+    out.trim_end().to_owned()
+}
+
+#[must_use]
+pub fn doctor_exit_code(resp: &Response) -> u8 {
+    match resp {
+        Response::Error { .. } => 1,
+        Response::Diagnoses { items } => {
+            u8::from(items.iter().any(|d| d.severity == Severity::Fail))
+        }
+        Response::DoctorFix { report } => {
+            u8::from(report.manual.iter().any(|d| d.severity == Severity::Fail))
+        }
+        _ => 0,
+    }
+}
+
+fn format_sites(sites: &[SiteEntry]) -> String {
+    if sites.is_empty() {
+        return "no sites".to_owned();
+    }
+    let show_wordpress = sites.iter().any(|entry| entry.is_wordpress);
+    let show_domain = sites
+        .iter()
+        .any(|e| e.primary_domain.is_some() || e.apex_shadowed_by.is_some());
+    let mut out = String::from("NAME\tKIND\tPHP\tSECURE\tSERVED\tDOCROOT\tFRONT-CTRL");
+    if show_domain {
+        out.push_str("\tDOMAIN");
+    }
+    if show_wordpress {
+        out.push_str("\tWORDPRESS");
+    }
+    for entry in sites {
+        let s = &entry.site;
+        let kind = match s.kind() {
+            SiteKind::Parked => "parked",
+            SiteKind::Linked => "linked",
+        };
+        let served = if s.web_subpath().as_os_str().is_empty() {
+            "/".to_owned()
+        } else {
+            s.web_subpath().display().to_string()
+        };
+        let front = if entry.uses_front_controller {
+            "index.php"
+        } else {
+            "direct"
+        };
+        let _ = write!(
+            out,
+            "\n{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            s.name(),
+            kind,
+            s.php(),
+            s.secure(),
+            served,
+            s.document_root().display(),
+            front
+        );
+        if show_domain {
+            let domain = match (&entry.primary_domain, &entry.apex_shadowed_by) {
+                (_, Some(by)) => format!("apex shadowed by {by}"),
+                (Some(p), None) => p.clone(),
+                (None, None) => "-".to_owned(),
+            };
+            let _ = write!(out, "\t{domain}");
+        }
+        if show_wordpress {
+            let wp = if entry.is_wordpress { "yes" } else { "-" };
+            let _ = write!(out, "\t{wp}");
+        }
+    }
+    out
+}
+
+fn format_parked(paths: &[String]) -> String {
+    if paths.is_empty() {
+        return "no parked folders".to_owned();
+    }
+    paths.join("\n")
+}
+
+fn format_remote_setup(url: &str, script_sha256: &str, expires_in_secs: u64) -> String {
+    let mins = expires_in_secs / 60;
+    format!(
+        "Run this on the OTHER device (needs sudo, curl, and openssl):\n\
+         \n\
+         \x20 curl -fsS --retry 3 -o kaarrot-setup.sh '{url}' && [ \"$(openssl dgst -sha256 -r kaarrot-setup.sh | cut -d' ' -f1)\" = \"{script_sha256}\" ] && sudo bash kaarrot-setup.sh\n\
+         \n\
+         How it works: it downloads Kaarrot's self-contained installer over HTTP, checks\n\
+         its SHA-256 matches the one ON THIS SCREEN (the trust anchor), then runs it -\n\
+         installing the embedded CA (system store plus Firefox/Chromium/Brave on Linux)\n\
+         and pointing .test at this host. If the hash does not match, the '&&' chain\n\
+         stops before sudo runs. The code expires in {mins} minutes and is single-use.\n\
+         The hash is what makes this safe - do not skip it. To undo on the device\n\
+         later:  sudo bash kaarrot-setup.sh uninstall"
+    )
+}
+
+fn format_service_state(s: ServiceRunState) -> &'static str {
+    match s {
+        ServiceRunState::Running => "running",
+        ServiceRunState::Stopped => "stopped",
+        ServiceRunState::Failed => "failed",
+        _ => "unknown",
+    }
+}
+
+fn flatten_cell(s: &str) -> String {
+    s.replace(['\t', '\r', '\n'], " ")
+}
+
+fn format_mails(mails: &[kaarrot_ipc::base::MailSummary]) -> String {
+    if mails.is_empty() {
+        return "no captured emails".to_owned();
+    }
+    let mut out = String::from("ID\tFROM\tSUBJECT");
+    for m in mails {
+        let subject = if m.subject.is_empty() {
+            "(no subject)".to_owned()
+        } else {
+            flatten_cell(&m.subject)
+        };
+        let _ = write!(out, "\n{}\t{}\t{}", m.id, flatten_cell(&m.from), subject);
+    }
+    out
+}
+
+fn format_mail(mail: &kaarrot_ipc::base::MailDetail) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "From:    {}", mail.from);
+    let _ = writeln!(out, "To:      {}", mail.to.join(", "));
+    let _ = writeln!(out, "Subject: {}", mail.subject);
+    out.push('\n');
+    match (&mail.text_body, &mail.html_body) {
+        (Some(text), _) => out.push_str(text),
+        (None, Some(_)) => out.push_str("(HTML-only message - open it in the GUI viewer)"),
+        (None, None) => out.push_str("(empty message)"),
+    }
+    out
+}
+
+fn format_services(services: &[ServiceStatus]) -> String {
+    if services.is_empty() {
+        return "no services".to_owned();
+    }
+    let mut out = String::from("SERVICE\tSTATE\tPORT\tVERSION\tENABLED\tINSTALLED");
+    for s in services {
+        if s.installed_versions.is_empty() {
+            let _ = write!(
+                out,
+                "\n{}\tnot installed\t-\t-\t{}\t-",
+                s.service, s.enabled
+            );
+            continue;
+        }
+        let version = s
+            .selected_version
+            .as_deref()
+            .or_else(|| s.installed_versions.last().map(String::as_str))
+            .unwrap_or("-");
+        let _ = write!(
+            out,
+            "\n{}\t{}\t{}\t{}\t{}\t{}",
+            s.service,
+            format_service_state(s.state),
+            s.port,
+            version,
+            s.enabled,
+            s.installed_versions.join(",")
+        );
+    }
+    out
+}
+
+fn format_tools(tools: &[ToolStatus]) -> String {
+    if tools.is_empty() {
+        return "no tools".to_owned();
+    }
+    let mut out = String::from("TOOL\tSTATUS\tCOMMANDS\tLOCATION");
+    for t in tools {
+        let status = if t.installed {
+            t.version.as_deref().unwrap_or("installed")
+        } else if t.external {
+            "external"
+        } else {
+            "not installed"
+        };
+        let location = t.external_path.as_deref().unwrap_or("-");
+        let _ = write!(
+            out,
+            "\n{}\t{}\t{}\t{}",
+            t.id,
+            status,
+            t.binaries.join(","),
+            location
+        );
+    }
+    out
+}
+
+fn format_tunnels(tunnels: &[TunnelInfo], cloudflared: &CloudflaredStatus) -> String {
+    let cf = if cloudflared.installed {
+        cloudflared.version.as_deref().map_or_else(
+            || "cloudflared: installed".to_owned(),
+            |v| format!("cloudflared: {v}"),
+        )
+    } else {
+        "cloudflared: not installed (run `kaarrot tunnel install`)".to_owned()
+    };
+    if tunnels.is_empty() {
+        return format!("{cf}\nno active tunnels");
+    }
+    let mut out = format!("{cf}\n\nSITE\tSTATE\tURL");
+    for t in tunnels {
+        let state = match t.state {
+            TunnelRunState::Running => "running",
+            TunnelRunState::Failed => "failed",
+            _ => "unknown",
+        };
+        let target = t.url.as_deref().or(t.hostname.as_deref()).unwrap_or("-");
+        let _ = write!(out, "\n{}\t{}\t{}", t.site, state, target);
+    }
+    out
+}
+
+fn format_named_tunnels(
+    tunnels: &[kaarrot_ipc::base::NamedTunnelMeta],
+    sites: &[kaarrot_ipc::base::SiteHostname],
+    zone: Option<&str>,
+) -> String {
+    let mut out = if tunnels.is_empty() {
+        "no named tunnels".to_owned()
+    } else {
+        let mut s = String::from("NAME\tUUID");
+        for t in tunnels {
+            let _ = write!(s, "\n{}\t{}", t.name, t.uuid);
+        }
+        s
+    };
+    if let Some(zone) = zone {
+        let _ = write!(out, "\n\nauthorized domain: {zone}");
+    }
+    if !sites.is_empty() {
+        out.push_str("\n\nEXPOSED SITE\tHOSTNAME");
+        for s in sites {
+            let _ = write!(out, "\n{}\t{}", s.site, s.hostname);
+        }
+    }
+    out
+}
+
+fn format_available_services(services: &[ServiceAvailability]) -> String {
+    if services.is_empty() {
+        return "no services available".to_owned();
+    }
+    let mut out = String::from("SERVICE\tAVAILABLE\tINSTALLED");
+    for s in services {
+        let available = if s.available.is_empty() {
+            "-".to_owned()
+        } else {
+            s.available.join(",")
+        };
+        let installed = if s.installed.is_empty() {
+            "-".to_owned()
+        } else {
+            s.installed.join(",")
+        };
+        let _ = write!(out, "\n{}\t{}\t{}", s.service, available, installed);
+    }
+    out
+}
+
+fn format_php_versions(
+    installed: &[PhpVersion],
+    default: PhpVersion,
+    updates: &[kaarrot_ipc::base::PhpUpdate],
+    settings: &std::collections::BTreeMap<String, String>,
+    version_settings: &std::collections::BTreeMap<
+        PhpVersion,
+        std::collections::BTreeMap<String, String>,
+    >,
+    directives: &std::collections::BTreeMap<PhpVersion, std::collections::BTreeMap<String, String>>,
+    pool: &std::collections::BTreeMap<PhpVersion, std::collections::BTreeMap<String, String>>,
+) -> String {
+    let versions = if installed.is_empty() {
+        format!("no PHP versions installed (default: {default}) - `kaarrot install php {default}`")
+    } else {
+        installed
+            .iter()
+            .map(|v| {
+                let mut line = if *v == default {
+                    format!("{v} (default)")
+                } else {
+                    v.to_string()
+                };
+                if let Some(u) = updates.iter().find(|u| u.version == *v) {
+                    let _ = write!(line, " - update available: {} → {}", u.installed, u.latest);
+                }
+                line
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut out = versions;
+    if !settings.is_empty() {
+        out.push_str("\n\nsettings:");
+        for (k, v) in settings {
+            let _ = write!(out, "\n  {k} = {v}");
+        }
+    }
+    for v in installed {
+        let overrides = version_settings.get(v);
+        let dirs = directives.get(v);
+        let _ = write!(out, "\n\nPHP {v}:");
+        if let Some(map) = overrides {
+            for (k, val) in map {
+                let _ = write!(
+                    out,
+                    "\n  {k} = {val}  (overrides {})",
+                    global_of(settings, k)
+                );
+            }
+        }
+        if let Some(map) = dirs {
+            for (k, val) in map {
+                let _ = write!(out, "\n  {k} = {val}");
+            }
+        }
+        let default = kaarrot_core::domain::php_pool::DEFAULT_MAX_CHILDREN;
+        match kaarrot_core::domain::php_pool::override_max_children(pool.get(v)) {
+            Some(n) => {
+                let _ = write!(
+                    out,
+                    "\n  pm.max_children = {n}  (overrides default {default})"
+                );
+            }
+            None => {
+                let _ = write!(out, "\n  pm.max_children = {default}  (default)");
+            }
+        }
+    }
+    out
+}
+
+fn global_of(settings: &std::collections::BTreeMap<String, String>, key: &str) -> String {
+    settings
+        .get(key)
+        .map_or_else(|| "PHP default".to_owned(), |v| format!("global {v}"))
+}
+
+fn format_available_php(
+    available: &[PhpVersion],
+    installed: &[PhpVersion],
+    legacy: &[PhpVersion],
+) -> String {
+    if available.is_empty() && legacy.is_empty() {
+        return "no installable PHP versions found for this platform".to_owned();
+    }
+    let tag = |v: &PhpVersion| {
+        if installed.contains(v) {
+            format!("{v} (installed)")
+        } else {
+            v.to_string()
+        }
+    };
+    let mut out = available.iter().map(&tag).collect::<Vec<_>>().join("\n");
+    if !legacy.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str("Legacy (out of support - no coverage, no dumps, cannot be default):\n");
+        out.push_str(&legacy.iter().map(&tag).collect::<Vec<_>>().join("\n"));
+    }
+    out
+}
+
+fn format_php_extensions(
+    by_version: &std::collections::BTreeMap<PhpVersion, Vec<kaarrot_ipc::base::PhpExtInfo>>,
+) -> String {
+    use std::fmt::Write as _;
+    if by_version.is_empty() {
+        return "no custom PHP extensions registered".to_owned();
+    }
+    let mut out = String::new();
+    for (v, exts) in by_version {
+        let _ = writeln!(out, "PHP {v}:");
+        for e in exts {
+            let kind = if e.zend {
+                "zend_extension"
+            } else {
+                "extension"
+            };
+            let missing = if e.present { "" } else { "  (missing!)" };
+            let _ = writeln!(out, "  {} [{kind}] {}{missing}", e.name, e.path);
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+fn format_status(r: &StatusReport) -> String {
+    use std::fmt::Write;
+    let mut s = String::new();
+    let rss = r
+        .daemon_rss_bytes
+        .map(|b| format!(", rss {}", fmt_bytes(b)))
+        .unwrap_or_default();
+    let _ = writeln!(
+        s,
+        "daemon    running (pid {}, up {}{})",
+        r.daemon_pid,
+        fmt_duration(r.uptime_secs),
+        rss
+    );
+    let version = if r.daemon_version.is_empty() {
+        "unknown"
+    } else {
+        &r.daemon_version
+    };
+    let _ = writeln!(s, "version   {version}");
+    let _ = writeln!(s, "tld       .{}", r.tld);
+    let redirected = r.port_redirect == Some(true);
+    if let Some(u) = r.web_unbound {
+        let _ = writeln!(
+            s,
+            "http      not serving - couldn't bind {} (run `kaarrot doctor`)",
+            u.http
+        );
+        let _ = writeln!(s, "https     not serving - couldn't bind {}", u.https);
+    } else {
+        let _ = writeln!(s, "http      {}", fmt_port(r.http, redirected));
+        let _ = writeln!(s, "https     {}", fmt_port(r.https, redirected));
+    }
+    if r.foreign_web_listener == Some(true) {
+        let _ = writeln!(
+            s,
+            "ports     conflict: another process is using 80/443 (run `kaarrot doctor`)"
+        );
+    }
+    if let Some(line) = redirect_stale_line(r) {
+        let _ = writeln!(s, "{line}");
+    }
+    if let Some(port) = r.dns_unbound {
+        let _ = writeln!(
+            s,
+            "dns       not resolving - couldn't bind port {port} (run `kaarrot doctor`)"
+        );
+    } else {
+        let _ = writeln!(s, "dns       {}", r.dns_addr);
+    }
+    let _ = writeln!(
+        s,
+        "ca        trusted: {}  ({})",
+        fmt_tristate(r.ca.trusted_system),
+        r.ca.path.display()
+    );
+    let _ = writeln!(
+        s,
+        "resolver  installed: {}",
+        fmt_tristate(r.resolver_installed)
+    );
+    if r.resolver_installed == Some(false) && r.web_unbound.is_none() {
+        let port = if r.http.bound == 80 {
+            String::new()
+        } else {
+            format!(":{}", r.http.bound)
+        };
+        let _ = writeln!(
+            s,
+            "          → not installed: reach sites at http://localhost{port}/~<name>.{}",
+            r.tld
+        );
+    }
+    if let Some([one, five, fifteen]) = r.load_avg {
+        let _ = writeln!(
+            s,
+            "load      {} {} {}",
+            fmt_centi(one),
+            fmt_centi(five),
+            fmt_centi(fifteen)
+        );
+    }
+    let _ = writeln!(
+        s,
+        "sites     {} parked, {} linked, {} secured",
+        r.sites.parked, r.sites.linked, r.sites.secured
+    );
+
+    if r.php.is_empty() {
+        let _ = write!(s, "\nphp       none installed");
+        return s;
+    }
+    let _ = write!(s, "\nphp");
+    for p in &r.php {
+        let _ = write!(s, "{}", format_php_pool_line(p, r.default_php));
+    }
+    s
+}
+
+fn format_php_pool_line(p: &PhpPoolStatus, default_php: PhpVersion) -> String {
+    use std::fmt::Write;
+    let default = if p.version == default_php {
+        " (default)"
+    } else {
+        ""
+    };
+    let state = match p.state {
+        PoolRunState::Running => "running",
+        PoolRunState::Stopped => "stopped",
+        PoolRunState::Failed => "failed",
+        _ => "?",
+    };
+    let mut line = format!("\n  {}{default}  {state}", p.version);
+    if let Some(pid) = p.pid {
+        let _ = write!(line, "  pid {pid}");
+    }
+    if let Some(listen) = &p.listen {
+        let _ = write!(line, "  {listen}");
+    }
+    if let Some(rss) = p.rss_bytes {
+        let _ = write!(line, "  rss {}", fmt_bytes(rss));
+    }
+    if let Some(update) = &p.update_available {
+        let _ = write!(line, "  update→{update}");
+    }
+    line
+}
+
+fn format_doctor(items: &[Diagnosis]) -> String {
+    use std::fmt::Write;
+    if items.is_empty() {
+        return "no findings".to_owned();
+    }
+    let mut s = String::new();
+    for (i, d) in items.iter().enumerate() {
+        if i > 0 {
+            s.push('\n');
+        }
+        let _ = write!(s, "{} {}", severity_mark(d.severity), d.title);
+        if !d.detail.is_empty() {
+            let _ = write!(s, "\n    {}", d.detail);
+        }
+        if let Some(remedy) = &d.remedy {
+            let _ = write!(s, "\n    → {remedy}");
+        }
+    }
+    s
+}
+
+fn format_fix(report: &FixReport) -> String {
+    use std::fmt::Write;
+    let mut s = String::new();
+    if report.performed.is_empty() {
+        s.push_str("no automatic fixes were applicable");
+    } else {
+        s.push_str("applied fixes:");
+        for f in &report.performed {
+            let mark = if f.ok { "✓" } else { "✗" };
+            let _ = write!(s, "\n  {mark} {}", f.message);
+        }
+    }
+    if !report.manual.is_empty() {
+        s.push_str("\n\nstill needs attention:");
+        for d in &report.manual {
+            let _ = write!(s, "\n  {} {}", severity_mark(d.severity), d.title);
+            if let Some(remedy) = &d.remedy {
+                let _ = write!(s, "\n      → {remedy}");
+            }
+        }
+    }
+    s
+}
+
+fn severity_mark(sev: Severity) -> &'static str {
+    match sev {
+        Severity::Ok => "✓",
+        Severity::Warn => "⚠",
+        Severity::Fail => "✗",
+        _ => "•",
+    }
+}
+
+fn fmt_port(p: PortStatus, redirected: bool) -> String {
+    if p.fell_back {
+        let tag = if redirected { "redirected" } else { "fallback" };
+        format!("{} → {} ({tag})", p.requested, p.bound)
+    } else {
+        p.bound.to_string()
+    }
+}
+
+fn fmt_tristate(b: Option<bool>) -> &'static str {
+    match b {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    }
+}
+
+fn redirect_stale_line(r: &StatusReport) -> Option<String> {
+    let mismatched =
+        |t: kaarrot_ipc::base::PortRedirectTargets| t.http != r.http.bound || t.https != r.https.bound;
+    if r.port_redirect_targets.is_some_and(mismatched) {
+        return Some(
+            "ports     stale redirect: pf targets a dead port (run `sudo kaarrot elevate ports`, \
+             then `sudo kaarrot elevate lan` if LAN is on; see `kaarrot doctor`)"
+                .to_owned(),
+        );
+    }
+    if r.lan_enabled && r.lan_redirect_targets.is_some_and(mismatched) {
+        return Some(
+            "ports     stale LAN redirect: other devices reach a dead port (run \
+             `sudo kaarrot elevate lan`; see `kaarrot doctor`)"
+                .to_owned(),
+        );
+    }
+    None
+}
+
+fn fmt_centi(c: u32) -> String {
+    format!("{}.{:02}", c / 100, c % 100)
+}
+
+fn fmt_duration(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    if h > 0 {
+        format!("{h}h{m}m")
+    } else if m > 0 {
+        format!("{m}m{s}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+fn fmt_bytes(b: u64) -> String {
+    if b < 1024 {
+        return format!("{b} B");
+    }
+    let kib = b / 1024;
+    if kib < 1024 {
+        return format!("{kib} KiB");
+    }
+    let mib_whole = kib / 1024;
+    let mib_tenths = (kib % 1024) * 10 / 1024;
+    format!("{mib_whole}.{mib_tenths} MiB")
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use kaarrot_ipc::base::ErrorCode;
+
+    #[test]
+    fn maps_lan_and_remote_setup_commands() {
+        use crate::base::cli::LanAction;
+        assert_eq!(
+            to_request(&Command::Lan {
+                action: LanAction::Enable
+            })
+            .unwrap(),
+            Request::SetLanEnabled { enabled: true }
+        );
+        assert_eq!(
+            to_request(&Command::Lan {
+                action: LanAction::Disable
+            })
+            .unwrap(),
+            Request::SetLanEnabled { enabled: false }
+        );
+        assert_eq!(
+            to_request(&Command::Lan {
+                action: LanAction::Status
+            })
+            .unwrap(),
+            Request::Status
+        );
+        assert_eq!(
+            to_request(&Command::RemoteSetup).unwrap(),
+            Request::MintRemoteSetupCode
+        );
+    }
+
+    #[test]
+    fn remote_setup_render_pins_the_script_hash_in_one_line() {
+        let out = format_remote_setup(
+            "http://192.168.1.42:7073/remote-setup?code=abc",
+            &"ab".repeat(32),
+            900,
+        );
+        assert!(out.contains(&"ab".repeat(32)), "script hash present: {out}");
+        assert!(
+            out.contains("openssl dgst -sha256 -r kaarrot-setup.sh"),
+            "hashes the downloaded script: {out}"
+        );
+        assert!(
+            out.contains("http://192.168.1.42:7073/remote-setup?code=abc"),
+            "installer fetched over the plain-HTTP url: {out}"
+        );
+        assert!(
+            !out.contains("https://") && !out.contains("--cacert"),
+            "no HTTPS / CA-file hop remains: {out}"
+        );
+        let cmd = out
+            .lines()
+            .find(|l| l.trim_start().starts_with("curl "))
+            .expect("has a curl command line");
+        assert_eq!(
+            cmd.matches("&&").count(),
+            2,
+            "the whole flow is one chained line (fetch && verify && run): {cmd}"
+        );
+        assert!(
+            cmd.contains("sudo bash kaarrot-setup.sh"),
+            "runs the verified script: {cmd}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn maps_each_command_to_its_request() {
+        assert_eq!(to_request(&Command::Ping).unwrap(), Request::Ping);
+        assert_eq!(to_request(&Command::Sites).unwrap(), Request::ListSites);
+        assert_eq!(
+            to_request(&Command::Park {
+                path: PathBuf::from("/srv/sites")
+            })
+            .unwrap(),
+            Request::Park {
+                path: PathBuf::from("/srv/sites")
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Unlink { name: "foo".into() }).unwrap(),
+            Request::Unlink { name: "foo".into() }
+        );
+        assert_eq!(
+            to_request(&Command::Unpark {
+                path: PathBuf::from("/srv/sites")
+            })
+            .unwrap(),
+            Request::Unpark {
+                path: "/srv/sites".into()
+            }
+        );
+        assert_eq!(
+            to_request(&Command::List {
+                target: crate::base::cli::ListTarget::Parked
+            })
+            .unwrap(),
+            Request::ListParked
+        );
+        assert_eq!(
+            to_request(&Command::Use {
+                first: "foo".into(),
+                version: Some("8.4".into())
+            })
+            .unwrap(),
+            Request::SetPhp {
+                name: "foo".into(),
+                version: PhpVersion::new(8, 4)
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Use {
+                first: "8.5".into(),
+                version: None
+            })
+            .unwrap(),
+            Request::SetDefaultPhp {
+                version: PhpVersion::new(8, 5)
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Set {
+                target: crate::base::cli::SetTarget::Php {
+                    setting: "memory_limit".into(),
+                    value: "512M".into(),
+                    only: None
+                }
+            })
+            .unwrap(),
+            Request::SetPhpSettings {
+                settings: std::collections::BTreeMap::from([(
+                    "memory_limit".to_string(),
+                    "512M".to_string()
+                )])
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Set {
+                target: crate::base::cli::SetTarget::Php {
+                    setting: "memory_limit".into(),
+                    value: "1G".into(),
+                    only: Some("8.3".into())
+                }
+            })
+            .unwrap(),
+            Request::SetPhpVersionSettings {
+                version: PhpVersion::new(8, 3),
+                settings: std::collections::BTreeMap::from([(
+                    "memory_limit".to_string(),
+                    "1G".to_string()
+                )])
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Unset {
+                target: crate::base::cli::UnsetTarget::Php {
+                    setting: "memory_limit".into(),
+                    only: None
+                }
+            })
+            .unwrap(),
+            Request::SetPhpSettings {
+                settings: std::collections::BTreeMap::from([(
+                    "memory_limit".to_string(),
+                    String::new()
+                )])
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Unset {
+                target: crate::base::cli::UnsetTarget::Php {
+                    setting: "memory_limit".into(),
+                    only: Some("8.3".into())
+                }
+            })
+            .unwrap(),
+            Request::SetPhpVersionSettings {
+                version: PhpVersion::new(8, 3),
+                settings: std::collections::BTreeMap::from([(
+                    "memory_limit".to_string(),
+                    String::new()
+                )])
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Install {
+                target: crate::base::cli::InstallTarget::Php {
+                    version: "8.5".into(),
+                    legacy: false,
+                }
+            })
+            .unwrap(),
+            Request::InstallPhp {
+                version: PhpVersion::new(8, 5),
+                confirm_legacy: false,
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Restart {
+                target: crate::base::cli::RestartTarget::Php {
+                    version: Some("8.5".into())
+                }
+            })
+            .unwrap(),
+            Request::RestartPhp {
+                version: PhpVersion::new(8, 5)
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Restart {
+                target: crate::base::cli::RestartTarget::Php { version: None }
+            })
+            .unwrap(),
+            Request::RestartAllPhp
+        );
+        assert_eq!(
+            to_request(&Command::Restart {
+                target: crate::base::cli::RestartTarget::Daemon
+            })
+            .unwrap(),
+            Request::RestartDaemon
+        );
+        assert_eq!(
+            to_request(&Command::Uninstall {
+                target: Some(crate::base::cli::UninstallTarget::Php {
+                    version: "8.5".into()
+                }),
+                yes: false
+            })
+            .unwrap(),
+            Request::UninstallPhp {
+                version: PhpVersion::new(8, 5)
+            }
+        );
+        assert_eq!(
+            to_request(&Command::List {
+                target: crate::base::cli::ListTarget::Php {
+                    check: false,
+                    available: false
+                }
+            })
+            .unwrap(),
+            Request::ListPhp
+        );
+        assert_eq!(to_request(&Command::Tools).unwrap(), Request::ListTools);
+        assert_eq!(
+            to_request(&Command::Install {
+                target: crate::base::cli::InstallTarget::Tool { id: "node".into() }
+            })
+            .unwrap(),
+            Request::InstallTool {
+                tool: "node".into()
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Uninstall {
+                target: Some(crate::base::cli::UninstallTarget::Tool { id: "bun".into() }),
+                yes: false
+            })
+            .unwrap(),
+            Request::UninstallTool { tool: "bun".into() }
+        );
+        assert_eq!(
+            to_request(&Command::List {
+                target: crate::base::cli::ListTarget::Php {
+                    check: true,
+                    available: false
+                }
+            })
+            .unwrap(),
+            Request::CheckPhpUpdates
+        );
+        assert_eq!(
+            to_request(&Command::List {
+                target: crate::base::cli::ListTarget::Php {
+                    check: false,
+                    available: true
+                }
+            })
+            .unwrap(),
+            Request::AvailablePhp
+        );
+        assert_eq!(
+            to_request(&Command::List {
+                target: crate::base::cli::ListTarget::Php {
+                    check: true,
+                    available: true
+                }
+            })
+            .unwrap(),
+            Request::AvailablePhp
+        );
+        assert_eq!(
+            to_request(&Command::Update {
+                target: Some(crate::base::cli::UpdateTarget::Php { version: None }),
+                yes: false,
+                edge: false,
+                stable: false,
+                force: false,
+            })
+            .unwrap(),
+            Request::UpdatePhp { version: None }
+        );
+        assert_eq!(
+            to_request(&Command::Update {
+                target: Some(crate::base::cli::UpdateTarget::Php {
+                    version: Some("8.5".into())
+                }),
+                yes: false,
+                edge: false,
+                stable: false,
+                force: false,
+            })
+            .unwrap(),
+            Request::UpdatePhp {
+                version: Some(PhpVersion::new(8, 5))
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Update {
+                target: None,
+                yes: false,
+                edge: false,
+                stable: false,
+                force: false,
+            })
+            .unwrap(),
+            Request::CheckUpdate { channel: None }
+        );
+        assert_eq!(
+            to_request(&Command::Update {
+                target: None,
+                yes: false,
+                edge: true,
+                stable: false,
+                force: false,
+            })
+            .unwrap(),
+            Request::CheckUpdate {
+                channel: Some(Channel::Edge)
+            }
+        );
+        assert!(matches!(
+            to_request(&Command::Update {
+                target: Some(crate::base::cli::UpdateTarget::Php { version: None }),
+                yes: true,
+                edge: false,
+                stable: false,
+                force: false,
+            }),
+            Err(ClientError::Usage(_))
+        ));
+        assert_eq!(
+            to_request(&Command::Secure { name: "foo".into() }).unwrap(),
+            Request::SetSecure {
+                name: "foo".into(),
+                secure: true
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Unsecure { name: "foo".into() }).unwrap(),
+            Request::SetSecure {
+                name: "foo".into(),
+                secure: false
+            }
+        );
+        assert_eq!(
+            to_request(&Command::FrontController {
+                name: "foo".into(),
+                state: crate::base::cli::OnOff::On,
+            })
+            .unwrap(),
+            Request::SetFrontController {
+                name: "foo".into(),
+                enabled: true
+            }
+        );
+        assert_eq!(
+            to_request(&Command::FrontController {
+                name: "foo".into(),
+                state: crate::base::cli::OnOff::Off,
+            })
+            .unwrap(),
+            Request::SetFrontController {
+                name: "foo".into(),
+                enabled: false
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Root {
+                name: "foo".into(),
+                path: Some("public".into()),
+                auto: false,
+            })
+            .unwrap(),
+            Request::SetWebRoot {
+                name: "foo".into(),
+                path: Some("public".into()),
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Root {
+                name: "foo".into(),
+                path: Some("public".into()),
+                auto: true,
+            })
+            .unwrap(),
+            Request::SetWebRoot {
+                name: "foo".into(),
+                path: None,
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Root {
+                name: "foo".into(),
+                path: None,
+                auto: false,
+            })
+            .unwrap(),
+            Request::SetWebRoot {
+                name: "foo".into(),
+                path: None,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_bad_version_and_name_before_connect() {
+        match to_request(&Command::Use {
+            first: "foo".into(),
+            version: Some("not-a-version".into()),
+        }) {
+            Err(ClientError::Usage(_)) => {}
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+        match to_request(&Command::Use {
+            first: "not-a-version".into(),
+            version: None,
+        }) {
+            Err(ClientError::Usage(_)) => {}
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+        match to_request(&Command::Unlink {
+            name: "bad/name".into(),
+        }) {
+            Err(ClientError::Usage(_)) => {}
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+        match to_request(&Command::Secure {
+            name: "bad name".into(),
+        }) {
+            Err(ClientError::Usage(_)) => {}
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+        match to_request(&Command::Set {
+            target: crate::base::cli::SetTarget::Php {
+                setting: "not_a_setting".into(),
+                value: "1".into(),
+                only: None,
+            },
+        }) {
+            Err(ClientError::Usage(_)) => {}
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+        match to_request(&Command::Set {
+            target: crate::base::cli::SetTarget::Php {
+                setting: "memory_limit".into(),
+                value: "bogus".into(),
+                only: None,
+            },
+        }) {
+            Err(ClientError::Usage(_)) => {}
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+        match to_request(&Command::Set {
+            target: crate::base::cli::SetTarget::Php {
+                setting: "memory_limit".into(),
+                value: "1G".into(),
+                only: Some("bogus".into()),
+            },
+        }) {
+            Err(ClientError::Usage(_)) => {}
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn php_ini_actions_map_and_validate() {
+        assert_eq!(
+            to_request(&Command::Php {
+                action: crate::base::cli::PhpAction::Ini {
+                    action: crate::base::cli::PhpIniAction::Set {
+                        version: "8.3".into(),
+                        name: "xdebug.mode".into(),
+                        value: "debug".into(),
+                    }
+                }
+            })
+            .unwrap(),
+            Request::SetPhpDirectives {
+                version: PhpVersion::new(8, 3),
+                directives: std::collections::BTreeMap::from([(
+                    "xdebug.mode".to_string(),
+                    "debug".to_string()
+                )])
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Php {
+                action: crate::base::cli::PhpAction::Ini {
+                    action: crate::base::cli::PhpIniAction::Unset {
+                        version: "8.3".into(),
+                        name: "xdebug.mode".into(),
+                    }
+                }
+            })
+            .unwrap(),
+            Request::SetPhpDirectives {
+                version: PhpVersion::new(8, 3),
+                directives: std::collections::BTreeMap::from([(
+                    "xdebug.mode".to_string(),
+                    String::new()
+                )])
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Php {
+                action: crate::base::cli::PhpAction::Ini {
+                    action: crate::base::cli::PhpIniAction::List
+                }
+            })
+            .unwrap(),
+            Request::ListPhp
+        );
+
+        for (name, value) in [
+            ("memory_limit", "1G"),
+            ("extension", "/evil.so"),
+            ("1bad", "x"),
+            ("xdebug.mode", "debug; evil"),
+        ] {
+            match to_request(&Command::Php {
+                action: crate::base::cli::PhpAction::Ini {
+                    action: crate::base::cli::PhpIniAction::Set {
+                        version: "8.3".into(),
+                        name: name.into(),
+                        value: value.into(),
+                    },
+                },
+            }) {
+                Err(ClientError::Usage(_)) => {}
+                other => panic!("expected Usage error for {name}={value}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn php_pool_actions_map_and_validate() {
+        assert_eq!(
+            to_request(&Command::Php {
+                action: crate::base::cli::PhpAction::Pool {
+                    action: crate::base::cli::PhpPoolAction::Set {
+                        version: "8.3".into(),
+                        name: "max_children".into(),
+                        value: "32".into(),
+                    }
+                }
+            })
+            .unwrap(),
+            Request::SetPhpPoolSettings {
+                version: PhpVersion::new(8, 3),
+                settings: std::collections::BTreeMap::from([(
+                    "max_children".to_string(),
+                    "32".to_string()
+                )])
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Php {
+                action: crate::base::cli::PhpAction::Pool {
+                    action: crate::base::cli::PhpPoolAction::Unset {
+                        version: "8.3".into(),
+                        name: "max_children".into(),
+                    }
+                }
+            })
+            .unwrap(),
+            Request::SetPhpPoolSettings {
+                version: PhpVersion::new(8, 3),
+                settings: std::collections::BTreeMap::from([(
+                    "max_children".to_string(),
+                    String::new()
+                )])
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Php {
+                action: crate::base::cli::PhpAction::Pool {
+                    action: crate::base::cli::PhpPoolAction::List
+                }
+            })
+            .unwrap(),
+            Request::ListPhp
+        );
+
+        for (name, value) in [
+            ("max_children", "0"),
+            ("max_children", "1025"),
+            ("max_children", "abc"),
+            ("max_children", ""),
+            ("start_servers", "4"),
+            ("pm.max_children", "32"),
+        ] {
+            match to_request(&Command::Php {
+                action: crate::base::cli::PhpAction::Pool {
+                    action: crate::base::cli::PhpPoolAction::Set {
+                        version: "8.3".into(),
+                        name: name.into(),
+                        value: value.into(),
+                    },
+                },
+            }) {
+                Err(ClientError::Usage(_)) => {}
+                other => panic!("expected Usage error for {name}={value}, got {other:?}"),
+            }
+        }
+
+        match to_request(&Command::Php {
+            action: crate::base::cli::PhpAction::Pool {
+                action: crate::base::cli::PhpPoolAction::Unset {
+                    version: "8.3".into(),
+                    name: "start_servers".into(),
+                },
+            },
+        }) {
+            Err(ClientError::Usage(_)) => {}
+            other => panic!("expected Usage error for an unknown unset name, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn renders_update_status_with_all_rows() {
+        let resp = Response::UpdateStatus {
+            current: "2.0.0".into(),
+            latest_stable: Some("2.0.5".into()),
+            latest_edge: Some("2.1.0-rc.1".into()),
+            channel: Channel::Stable,
+            available: true,
+            target: Some("2.0.5".into()),
+            ahead_of_stable: false,
+            source: UpdateSource::Live,
+            checked_at_epoch: None,
+        };
+        let out = render(&resp, false).stdout;
+        assert!(out.contains("Current:       2.0.0"), "{out}");
+        assert!(out.contains("Latest stable: 2.0.5"), "{out}");
+        assert!(out.contains("Latest edge:   2.1.0-rc.1"), "{out}");
+        assert!(out.contains("Channel:       stable"), "{out}");
+        assert!(
+            out.contains("Status:        update available: 2.0.5"),
+            "{out}"
+        );
+        assert!(out.contains("Source:        live"), "{out}");
+        assert_eq!(render(&resp, false).code, 0);
+    }
+
+    #[test]
+    fn renders_update_status_cached_and_ahead_of_stable() {
+        let resp = Response::UpdateStatus {
+            current: "2.1.0-rc.3".into(),
+            latest_stable: Some("2.0.5".into()),
+            latest_edge: Some("2.1.0-rc.3".into()),
+            channel: Channel::Stable,
+            available: false,
+            target: None,
+            ahead_of_stable: true,
+            source: UpdateSource::Cached,
+            checked_at_epoch: None,
+        };
+        let out = render(&resp, false).stdout;
+        assert!(out.contains("ahead of stable"), "{out}");
+        assert!(out.contains("Source:        cached"), "{out}");
+    }
+
+    #[test]
+    fn renders_human_responses_and_exit_codes() {
+        assert_eq!(render(&Response::Pong, false).stdout, "pong");
+        assert_eq!(render(&Response::Pong, false).code, 0);
+        assert_eq!(render(&Response::Ok, false).code, 0);
+
+        let empty = render(&Response::Sites { sites: vec![] }, false);
+        assert_eq!(empty.stdout, "no sites");
+        assert_eq!(empty.code, 0);
+
+        let tools = render(
+            &Response::Tools {
+                tools: vec![
+                    ToolStatus {
+                        id: "node".into(),
+                        display_name: "Node.js".into(),
+                        installed: true,
+                        version: Some("v24.17.0".into()),
+                        binaries: vec!["node".into(), "npm".into(), "npx".into()],
+                        external: false,
+                        external_path: None,
+                    },
+                    ToolStatus {
+                        id: "bun".into(),
+                        display_name: "Bun".into(),
+                        installed: false,
+                        version: None,
+                        binaries: vec!["bun".into(), "bunx".into()],
+                        external: true,
+                        external_path: Some("/opt/homebrew/bin/bun".into()),
+                    },
+                ],
+            },
+            false,
+        );
+        assert!(tools.stdout.contains("node"));
+        assert!(tools.stdout.contains("v24.17.0"));
+        assert!(tools.stdout.contains("npm"));
+        assert!(tools.stdout.contains("external"));
+        assert!(tools.stdout.contains("/opt/homebrew/bin/bun"));
+        assert_eq!(tools.code, 0);
+
+        let site = Site::linked("foo", "/srv/foo", PhpVersion::new(8, 3)).unwrap();
+        let listed = render(
+            &Response::Sites {
+                sites: vec![SiteEntry {
+                    site,
+                    is_wordpress: false,
+                    primary_domain: None,
+                    domains: vec![],
+                    apex_shadowed_by: None,
+                    uses_front_controller: true,
+                    is_laravel: false,
+                }],
+            },
+            false,
+        );
+        assert!(listed.stdout.contains("foo"));
+        assert!(listed.stdout.contains("linked"));
+        assert!(listed.stdout.contains("8.3"));
+        assert!(
+            !listed.stdout.contains("WORDPRESS"),
+            "no WORDPRESS column when nothing listed is WordPress"
+        );
+        assert!(
+            listed.stdout.contains("FRONT-CTRL"),
+            "front-controller column header"
+        );
+        assert!(
+            listed.stdout.contains("index.php"),
+            "uses_front_controller=true renders as index.php"
+        );
+        assert_eq!(listed.code, 0);
+
+        let blog = Site::parked("blog", "/srv/blog", PhpVersion::new(8, 3)).unwrap();
+        let with_wp = render(
+            &Response::Sites {
+                sites: vec![SiteEntry {
+                    site: blog,
+                    is_wordpress: true,
+                    primary_domain: None,
+                    domains: vec![],
+                    apex_shadowed_by: None,
+                    uses_front_controller: false,
+                    is_laravel: false,
+                }],
+            },
+            false,
+        );
+        assert!(with_wp.stdout.contains("WORDPRESS"));
+        assert!(with_wp.stdout.contains("yes"));
+        assert!(
+            with_wp.stdout.contains("direct"),
+            "uses_front_controller=false renders as direct"
+        );
+
+        let err = render(
+            &Response::Error {
+                code: ErrorCode::NotFound,
+                message: "nope".into(),
+            },
+            false,
+        );
+        assert!(err.stdout.is_empty());
+        assert!(err.stderr.contains("nope"));
+        assert_eq!(err.code, 1);
+    }
+
+    #[test]
+    fn renders_parked_folders() {
+        let empty = render(&Response::Parked { paths: vec![] }, false);
+        assert_eq!(empty.stdout, "no parked folders");
+        assert_eq!(empty.code, 0);
+
+        let listed = render(
+            &Response::Parked {
+                paths: vec!["/srv/a".into(), "/srv/b".into()],
+            },
+            false,
+        );
+        assert!(listed.stdout.contains("/srv/a"));
+        assert!(listed.stdout.contains("/srv/b"));
+        assert_eq!(listed.code, 0);
+    }
+
+    #[test]
+    fn renders_php_versions_marking_default() {
+        let r = render(
+            &Response::PhpVersions {
+                installed: vec![PhpVersion::new(8, 3), PhpVersion::new(8, 5)],
+                default: PhpVersion::new(8, 5),
+                updates: vec![kaarrot_ipc::base::PhpUpdate {
+                    version: PhpVersion::new(8, 3),
+                    installed: "8.3.6".into(),
+                    latest: "8.3.31".into(),
+                }],
+                settings: std::collections::BTreeMap::new(),
+                version_settings: Box::new(std::collections::BTreeMap::new()),
+                directives: Box::new(std::collections::BTreeMap::new()),
+                pool: Box::new(std::collections::BTreeMap::new()),
+            },
+            false,
+        );
+        assert_eq!(r.code, 0);
+        assert!(r.stdout.contains("8.5 (default)"));
+        assert!(!r.stdout.contains("8.3 (default)"));
+        assert!(r.stdout.contains("8.3 - update available: 8.3.6 → 8.3.31"));
+        assert!(!r.stdout.contains("8.5 - update available"));
+        assert!(!r.stdout.contains("settings:"));
+
+        let empty = render(
+            &Response::PhpVersions {
+                installed: vec![],
+                default: PhpVersion::new(8, 3),
+                updates: vec![],
+                settings: std::collections::BTreeMap::new(),
+                version_settings: Box::new(std::collections::BTreeMap::new()),
+                directives: Box::new(std::collections::BTreeMap::new()),
+                pool: Box::new(std::collections::BTreeMap::new()),
+            },
+            false,
+        );
+        assert!(empty.stdout.contains("no PHP versions installed"));
+    }
+
+    #[test]
+    fn renders_php_versions_with_per_version_overrides_and_directives() {
+        let v83 = PhpVersion::new(8, 3);
+        let r = render(
+            &Response::PhpVersions {
+                installed: vec![v83, PhpVersion::new(8, 5)],
+                default: PhpVersion::new(8, 5),
+                updates: vec![],
+                settings: std::collections::BTreeMap::from([(
+                    "memory_limit".to_string(),
+                    "512M".to_string(),
+                )]),
+                version_settings: Box::new(std::collections::BTreeMap::from([(
+                    v83,
+                    std::collections::BTreeMap::from([
+                        ("memory_limit".to_string(), "1G".to_string()),
+                        ("display_errors".to_string(), "Off".to_string()),
+                    ]),
+                )])),
+                directives: Box::new(std::collections::BTreeMap::from([(
+                    v83,
+                    std::collections::BTreeMap::from([(
+                        "xdebug.mode".to_string(),
+                        "debug".to_string(),
+                    )]),
+                )])),
+                pool: Box::new(std::collections::BTreeMap::from([(
+                    v83,
+                    std::collections::BTreeMap::from([(
+                        "max_children".to_string(),
+                        "32".to_string(),
+                    )]),
+                )])),
+            },
+            false,
+        );
+        assert_eq!(r.code, 0);
+        assert!(r.stdout.contains("PHP 8.3:"), "got: {}", r.stdout);
+        assert!(
+            r.stdout
+                .contains("memory_limit = 1G  (overrides global 512M)"),
+            "got: {}",
+            r.stdout
+        );
+        assert!(
+            r.stdout
+                .contains("display_errors = Off  (overrides PHP default)"),
+            "got: {}",
+            r.stdout
+        );
+        assert!(
+            r.stdout.contains("xdebug.mode = debug"),
+            "got: {}",
+            r.stdout
+        );
+        assert!(
+            r.stdout
+                .contains("pm.max_children = 32  (overrides default 16)"),
+            "got: {}",
+            r.stdout
+        );
+        assert!(r.stdout.contains("PHP 8.5:"), "got: {}", r.stdout);
+        assert!(
+            r.stdout.contains("pm.max_children = 16  (default)"),
+            "8.5 has no override, so it reports the default; got: {}",
+            r.stdout
+        );
+    }
+
+    #[test]
+    fn php_ext_add_maps_and_defaults_name() {
+        let req = to_request(&Command::Php {
+            action: crate::base::cli::PhpAction::Ext {
+                action: crate::base::cli::PhpExtAction::Add {
+                    version: "8.5".into(),
+                    path: "/opt/php/pecl/scrypt.so".into(),
+                    zend: false,
+                    name: None,
+                },
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            req,
+            Request::AddPhpExtension {
+                version: PhpVersion::new(8, 5),
+                path: "/opt/php/pecl/scrypt.so".to_string(),
+                name: None,
+                zend: false,
+            }
+        );
+    }
+
+    #[test]
+    fn php_ext_add_rejects_non_absolute_path_client_side() {
+        let err = to_request(&Command::Php {
+            action: crate::base::cli::PhpAction::Ext {
+                action: crate::base::cli::PhpExtAction::Add {
+                    version: "8.5".into(),
+                    path: "relative/scrypt.so".into(),
+                    zend: false,
+                    name: None,
+                },
+            },
+        });
+        assert!(matches!(err, Err(ClientError::Usage(_))));
+    }
+
+    #[test]
+    fn php_ext_list_and_remove_map() {
+        assert_eq!(
+            to_request(&Command::Php {
+                action: crate::base::cli::PhpAction::Ext {
+                    action: crate::base::cli::PhpExtAction::List
+                }
+            })
+            .unwrap(),
+            Request::ListPhpExtensions
+        );
+        assert_eq!(
+            to_request(&Command::Php {
+                action: crate::base::cli::PhpAction::Ext {
+                    action: crate::base::cli::PhpExtAction::Remove {
+                        version: "8.5".into(),
+                        name: "scrypt".into(),
+                    }
+                }
+            })
+            .unwrap(),
+            Request::RemovePhpExtension {
+                version: PhpVersion::new(8, 5),
+                name: "scrypt".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn renders_php_extensions_grouped_with_missing_flag() {
+        let r = render(
+            &Response::PhpExtensions {
+                by_version: std::collections::BTreeMap::from([(
+                    PhpVersion::new(8, 5),
+                    vec![
+                        kaarrot_ipc::base::PhpExtInfo {
+                            name: "scrypt".into(),
+                            path: "/a/scrypt.so".into(),
+                            zend: false,
+                            present: true,
+                        },
+                        kaarrot_ipc::base::PhpExtInfo {
+                            name: "xdebug".into(),
+                            path: "/a/xdebug.so".into(),
+                            zend: true,
+                            present: false,
+                        },
+                    ],
+                )]),
+            },
+            false,
+        );
+        assert_eq!(r.code, 0);
+        assert!(r.stdout.contains("PHP 8.5:"));
+        assert!(r.stdout.contains("scrypt [extension] /a/scrypt.so"));
+        assert!(r
+            .stdout
+            .contains("xdebug [zend_extension] /a/xdebug.so  (missing!)"));
+    }
+
+    #[test]
+    fn renders_empty_php_extensions() {
+        let r = render(
+            &Response::PhpExtensions {
+                by_version: std::collections::BTreeMap::new(),
+            },
+            false,
+        );
+        assert!(r.stdout.contains("no custom PHP extensions registered"));
+    }
+
+    #[test]
+    fn renders_php_settings_block() {
+        let r = render(
+            &Response::PhpVersions {
+                installed: vec![PhpVersion::new(8, 5)],
+                default: PhpVersion::new(8, 5),
+                updates: vec![],
+                settings: std::collections::BTreeMap::from([
+                    ("memory_limit".to_string(), "512M".to_string()),
+                    ("display_errors".to_string(), "On".to_string()),
+                ]),
+                version_settings: Box::new(std::collections::BTreeMap::new()),
+                directives: Box::new(std::collections::BTreeMap::new()),
+                pool: Box::new(std::collections::BTreeMap::new()),
+            },
+            false,
+        );
+        assert_eq!(r.code, 0);
+        assert!(r.stdout.contains("settings:"));
+        assert!(r.stdout.contains("memory_limit = 512M"));
+        assert!(r.stdout.contains("display_errors = On"));
+    }
+
+    #[test]
+    fn renders_available_php_tagging_installed() {
+        let r = render(
+            &Response::AvailablePhp {
+                available: vec![
+                    PhpVersion::new(8, 3),
+                    PhpVersion::new(8, 4),
+                    PhpVersion::new(8, 5),
+                ],
+                installed: vec![PhpVersion::new(8, 4)],
+                legacy: vec![],
+            },
+            false,
+        );
+        assert_eq!(r.code, 0);
+        assert!(r.stdout.contains("8.4 (installed)"));
+        assert!(r.stdout.contains("\n8.3") || r.stdout.starts_with("8.3"));
+        assert!(!r.stdout.contains("8.3 (installed)"));
+        assert!(!r.stdout.contains("8.5 (installed)"));
+        assert!(!r.stdout.contains("Legacy"), "no legacy section when empty");
+
+        let empty = render(
+            &Response::AvailablePhp {
+                available: vec![],
+                installed: vec![],
+                legacy: vec![],
+            },
+            false,
+        );
+        assert!(empty.stdout.contains("no installable PHP versions"));
+    }
+
+    #[test]
+    fn renders_available_php_legacy_section() {
+        let r = render(
+            &Response::AvailablePhp {
+                available: vec![PhpVersion::new(8, 4), PhpVersion::new(8, 5)],
+                installed: vec![PhpVersion::new(8, 1)],
+                legacy: vec![PhpVersion::new(7, 4), PhpVersion::new(8, 1)],
+            },
+            false,
+        );
+        assert_eq!(r.code, 0);
+        assert!(r.stdout.contains("Legacy (out of support"));
+        assert!(r.stdout.contains("7.4"));
+        assert!(r.stdout.contains("8.1 (installed)"));
+    }
+
+    #[test]
+    fn use_rejects_legacy_default() {
+        match to_request(&Command::Use {
+            first: "7.4".into(),
+            version: None,
+        }) {
+            Err(ClientError::Usage(msg)) => assert!(msg.contains("legacy")),
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn install_legacy_requires_flag() {
+        match to_request(&Command::Install {
+            target: crate::base::cli::InstallTarget::Php {
+                version: "7.4".into(),
+                legacy: false,
+            },
+        }) {
+            Err(ClientError::Usage(msg)) => assert!(msg.contains("--legacy")),
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+        assert_eq!(
+            to_request(&Command::Install {
+                target: crate::base::cli::InstallTarget::Php {
+                    version: "7.4".into(),
+                    legacy: true,
+                },
+            })
+            .unwrap(),
+            Request::InstallPhp {
+                version: PhpVersion::new(7, 4),
+                confirm_legacy: true,
+            }
+        );
+    }
+
+    #[test]
+    fn maps_status_and_doctor_commands() {
+        assert_eq!(to_request(&Command::Status).unwrap(), Request::Status);
+        assert_eq!(
+            to_request(&Command::Doctor { action: None }).unwrap(),
+            Request::Diagnose
+        );
+        assert_eq!(
+            to_request(&Command::Doctor {
+                action: Some(crate::base::cli::DoctorAction::Fix)
+            })
+            .unwrap(),
+            Request::DoctorFix
+        );
+    }
+
+    fn sample_report() -> kaarrot_ipc::base::StatusReport {
+        kaarrot_ipc::base::StatusReport {
+            daemon_pid: 4242,
+            uptime_secs: 65,
+            daemon_rss_bytes: Some(12_000_000),
+            tld: "test".into(),
+            http: PortStatus {
+                requested: 80,
+                bound: 8080,
+                fell_back: true,
+            },
+            https: PortStatus {
+                requested: 443,
+                bound: 443,
+                fell_back: false,
+            },
+            dns_addr: "127.0.0.1:1053".parse().unwrap(),
+            ca: kaarrot_ipc::base::CaStatus {
+                path: "/x/ca.cert.pem".into(),
+                fingerprint: "ab".repeat(32),
+                trusted_system: Some(false),
+                php_trusts_ca: None,
+                browser_trust: None,
+            },
+            resolver_installed: None,
+            port_redirect: None,
+            foreign_web_listener: None,
+            resolver_backup: None,
+            default_php: PhpVersion::new(8, 5),
+            php: vec![kaarrot_ipc::base::PhpPoolStatus {
+                version: PhpVersion::new(8, 5),
+                installed_patch: Some("8.5.6".into()),
+                state: PoolRunState::Running,
+                pid: Some(99),
+                listen: Some("/run/fpm.sock".into()),
+                rss_bytes: Some(3_200_000),
+                update_available: None,
+            }],
+            sites: kaarrot_ipc::base::SiteCounts {
+                parked: 2,
+                linked: 1,
+                secured: 1,
+            },
+            load_avg: Some([152, 48, 5]),
+            daemon_version: "2.0.1".into(),
+            services: vec![],
+            mail: None,
+            web_unbound: None,
+            dns_unbound: None,
+            boot_id: None,
+            shared_sites: 0,
+            symlink_protection: true,
+            shadows: vec![],
+            mcp_enabled: false,
+            lan_enabled: false,
+            lan_ip: None,
+            lan_setup_bound: None,
+            port_redirect_targets: None,
+            lan_redirect_targets: None,
+        }
+    }
+
+    #[test]
+    fn domain_add_remove_primary_reset_map_to_requests() {
+        use crate::base::cli::DomainAction;
+        assert_eq!(
+            to_request(&Command::Domain {
+                action: DomainAction::Add {
+                    site: "foo".into(),
+                    domain: "api.foo.test".into(),
+                },
+            })
+            .unwrap(),
+            Request::AddDomain {
+                name: "foo".into(),
+                domain: "api.foo.test".into(),
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Domain {
+                action: DomainAction::Primary {
+                    site: "foo".into(),
+                    domain: "corp.test".into(),
+                },
+            })
+            .unwrap(),
+            Request::SetPrimaryDomain {
+                name: "foo".into(),
+                domain: "corp.test".into(),
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Domain {
+                action: DomainAction::Reset { site: "foo".into() },
+            })
+            .unwrap(),
+            Request::ResetDomains { name: "foo".into() }
+        );
+    }
+
+    #[test]
+    fn domain_and_proxy_commands_accept_a_dotted_proxy_name() {
+        use crate::base::cli::{DomainAction, ProxyAction};
+        assert_eq!(
+            to_request(&Command::Proxy {
+                action: ProxyAction::Add {
+                    first: "api.account".into(),
+                    second: "http://127.0.0.1:9011".into(),
+                    third: None,
+                },
+            })
+            .unwrap(),
+            Request::AddProxy {
+                name: "api.account".into(),
+                url: "http://127.0.0.1:9011".into(),
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Proxy {
+                action: ProxyAction::Remove {
+                    target: "api.account".into(),
+                    prefix: None,
+                },
+            })
+            .unwrap(),
+            Request::RemoveProxy {
+                name: "api.account".into(),
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Domain {
+                action: DomainAction::Add {
+                    site: "account-dev".into(),
+                    domain: "custom-domain.test".into(),
+                },
+            })
+            .unwrap(),
+            Request::AddDomain {
+                name: "account-dev".into(),
+                domain: "custom-domain.test".into(),
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Domain {
+                action: DomainAction::Reset {
+                    site: "api.account".into(),
+                },
+            })
+            .unwrap(),
+            Request::ResetDomains {
+                name: "api.account".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn malformed_names_and_dotted_rule_targets_are_usage_errors() {
+        use crate::base::cli::ProxyAction;
+        let err = to_request(&Command::Proxy {
+            action: ProxyAction::Add {
+                first: "api..account".into(),
+                second: "http://127.0.0.1:9011".into(),
+                third: None,
+            },
+        })
+        .unwrap_err();
+        assert!(matches!(err, ClientError::Usage(_)), "got: {err:?}");
+        assert_eq!(
+            err.to_string(),
+            "invalid site or proxy name \"api..account\": proxy name \"api..account\" is invalid: \
+             domain must not contain an empty label"
+        );
+        assert!(to_request(&Command::Proxy {
+            action: ProxyAction::Add {
+                first: "api.account".into(),
+                second: "/app".into(),
+                third: Some("http://127.0.0.1:8080".into()),
+            },
+        })
+        .is_err());
+        assert!(to_request(&Command::Proxy {
+            action: ProxyAction::Remove {
+                target: "api.account".into(),
+                prefix: Some("/app".into()),
+            },
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn domain_list_is_handled_locally() {
+        use crate::base::cli::DomainAction;
+        assert!(matches!(
+            to_request(&Command::Domain {
+                action: DomainAction::List { site: None },
+            }),
+            Err(ClientError::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn validate_domain_accepts_and_rejects() {
+        assert!(validate_domain("api.foo.test").is_ok());
+        assert!(validate_domain("*.foo.test").is_ok());
+        assert!(validate_domain("foo").is_err());
+        assert!(validate_domain("foo.*.test").is_err());
+        assert!(validate_domain("a_b.test").is_err());
+        assert!(validate_domain("foo..test").is_err());
+    }
+
+    #[test]
+    fn render_domains_marks_primary_and_shadow() {
+        let e = SiteEntry {
+            site: Site::linked("blog", "/srv/blog", PhpVersion::new(8, 3)).unwrap(),
+            is_wordpress: false,
+            primary_domain: Some("corp.test".into()),
+            domains: vec!["corp.test".into(), "*.blog.test".into()],
+            apex_shadowed_by: Some("shop".into()),
+            uses_front_controller: false,
+            is_laravel: false,
+        };
+        let r = render_domains(&[e], "test", None, false);
+        assert!(r.stdout.contains("corp.test (primary)"));
+        assert!(r.stdout.contains("*.blog.test"));
+        assert!(r.stdout.contains("apex shadowed by shop"));
+    }
+
+    #[test]
+    fn render_domains_synthesizes_default_domain() {
+        let e = SiteEntry {
+            site: Site::linked("foo", "/srv/foo", PhpVersion::new(8, 3)).unwrap(),
+            is_wordpress: false,
+            primary_domain: None,
+            domains: vec![],
+            apex_shadowed_by: None,
+            uses_front_controller: false,
+            is_laravel: false,
+        };
+        let r = render_domains(&[e], "test", None, false);
+        assert!(r.stdout.contains("foo.test (primary)"));
+    }
+
+    #[test]
+    fn render_domains_unknown_site_filter_errors() {
+        let r = render_domains(&[], "test", Some("ghost"), false);
+        assert_eq!(r.code, 1);
+        assert_eq!(
+            r.stderr,
+            "no site named \"ghost\" (a proxy's domains are listed by `kaarrot proxy list`)"
+        );
+    }
+
+    #[test]
+    fn fmt_port_distinguishes_fallback_from_redirect() {
+        let fell_back = PortStatus {
+            requested: 80,
+            bound: 8080,
+            fell_back: true,
+        };
+        assert_eq!(fmt_port(fell_back, false), "80 → 8080 (fallback)");
+        assert_eq!(fmt_port(fell_back, true), "80 → 8080 (redirected)");
+        let bound = PortStatus {
+            requested: 80,
+            bound: 80,
+            fell_back: false,
+        };
+        assert_eq!(fmt_port(bound, true), "80");
+    }
+
+    #[test]
+    fn status_shows_stale_redirect_lines() {
+        let mut r = sample_report();
+        r.http.bound = 8080;
+        r.https.bound = 8443;
+
+        r.port_redirect_targets = Some(kaarrot_ipc::base::PortRedirectTargets {
+            http: 9090,
+            https: 9443,
+        });
+        let out = format_status(&r);
+        assert!(out.contains("stale redirect"), "{out}");
+        assert!(out.contains("elevate ports"), "{out}");
+
+        r.port_redirect_targets = Some(kaarrot_ipc::base::PortRedirectTargets {
+            http: 8080,
+            https: 8443,
+        });
+        r.lan_enabled = true;
+        r.lan_redirect_targets = Some(kaarrot_ipc::base::PortRedirectTargets {
+            http: 80,
+            https: 443,
+        });
+        let out = format_status(&r);
+        assert!(out.contains("stale LAN redirect"), "{out}");
+
+        r.lan_redirect_targets = Some(kaarrot_ipc::base::PortRedirectTargets {
+            http: 8080,
+            https: 8443,
+        });
+        let out = format_status(&r);
+        assert!(!out.contains("stale"), "{out}");
+    }
+
+    #[test]
+    fn status_degraded_web_ports_shows_not_serving() {
+        let mut r = sample_report();
+        r.http = PortStatus {
+            requested: 80,
+            bound: 0,
+            fell_back: true,
+        };
+        r.https = PortStatus {
+            requested: 443,
+            bound: 0,
+            fell_back: true,
+        };
+        r.web_unbound = Some(kaarrot_ipc::base::UnboundWeb {
+            http: 8080,
+            https: 8443,
+        });
+        let out = format_status(&r);
+        assert!(out.contains("not serving - couldn't bind 8080"), "{out}");
+        assert!(out.contains("not serving - couldn't bind 8443"), "{out}");
+        assert!(!out.contains("→ 0"), "{out}");
+    }
+
+    #[test]
+    fn status_degraded_dns_shows_not_resolving() {
+        let mut r = sample_report();
+        r.dns_unbound = Some(1053);
+        let out = format_status(&r);
+        assert!(
+            out.contains("not resolving - couldn't bind port 1053"),
+            "{out}"
+        );
+        assert!(!out.contains("dns       127.0.0.1:1053"), "{out}");
+    }
+
+    #[test]
+    fn renders_status_human_block() {
+        let out = render(
+            &Response::Status {
+                report: Box::new(sample_report()),
+            },
+            false,
+        );
+        assert_eq!(out.code, 0);
+        assert!(out.stdout.contains("pid 4242"));
+        assert!(out.stdout.contains("version   2.0.1"));
+        assert!(out.stdout.contains("80 → 8080 (fallback)"));
+        assert!(out.stdout.contains("trusted: no"));
+        assert!(out.stdout.contains("installed: unknown"));
+        assert!(out.stdout.contains("1.52 0.48 0.05"));
+        assert!(out.stdout.contains("8.5 (default)  running"));
+        assert!(out.stdout.contains("pid 99"));
+    }
+
+    #[test]
+    fn status_shows_unknown_for_empty_daemon_version() {
+        let mut report = sample_report();
+        report.daemon_version = String::new();
+        let out = render(
+            &Response::Status {
+                report: Box::new(report),
+            },
+            false,
+        );
+        assert!(
+            out.stdout.contains("version   unknown"),
+            "got: {}",
+            out.stdout
+        );
+    }
+
+    #[test]
+    fn renders_doctor_and_sets_exit_code_on_fail() {
+        let warn_only = Response::Diagnoses {
+            items: vec![Diagnosis {
+                code: kaarrot_ipc::base::DiagnosisCode::CaNotTrusted,
+                severity: Severity::Warn,
+                title: "Local CA not trusted".into(),
+                detail: "d".into(),
+                remedy: Some("sudo kaarrot elevate trust".into()),
+            }],
+        };
+        let r = render(&warn_only, false);
+        assert_eq!(r.code, 0, "warn-only must not fail the exit code");
+        assert!(r.stdout.contains("⚠ Local CA not trusted"));
+        assert!(r.stdout.contains("→ sudo kaarrot elevate trust"));
+
+        let with_fail = Response::Diagnoses {
+            items: vec![Diagnosis {
+                code: kaarrot_ipc::base::DiagnosisCode::NoPhpInstalled,
+                severity: Severity::Fail,
+                title: "No PHP".into(),
+                detail: "d".into(),
+                remedy: None,
+            }],
+        };
+        assert_eq!(render(&with_fail, false).code, 1);
+        assert_eq!(render(&with_fail, true).code, 1);
+    }
+
+    #[test]
+    fn renders_doctor_fix_report() {
+        let resp = Response::DoctorFix {
+            report: FixReport {
+                performed: vec![kaarrot_ipc::base::FixResult {
+                    code: kaarrot_ipc::base::DiagnosisCode::FpmPoolFailed,
+                    ok: true,
+                    message: "restarted PHP 8.5 FPM pool".into(),
+                }],
+                manual: vec![Diagnosis {
+                    code: kaarrot_ipc::base::DiagnosisCode::ResolverNotInstalled,
+                    severity: Severity::Warn,
+                    title: "Resolver not installed".into(),
+                    detail: "d".into(),
+                    remedy: Some("sudo kaarrot elevate resolver".into()),
+                }],
+            },
+        };
+        let r = render(&resp, false);
+        assert_eq!(r.code, 0);
+        assert!(r.stdout.contains("✓ restarted PHP 8.5 FPM pool"));
+        assert!(r.stdout.contains("still needs attention"));
+        assert!(r.stdout.contains("sudo kaarrot elevate resolver"));
+    }
+
+    #[test]
+    fn fmt_bytes_is_human_readable() {
+        assert_eq!(fmt_bytes(512), "512 B");
+        assert_eq!(fmt_bytes(2048), "2 KiB");
+        assert_eq!(fmt_bytes(3_200_000), "3.0 MiB");
+    }
+
+    #[test]
+    fn json_rendering_is_valid_and_codes_match() {
+        let ok = render(&Response::Ok, true);
+        assert!(serde_json::from_str::<serde_json::Value>(&ok.stdout).is_ok());
+        assert_eq!(ok.code, 0);
+
+        let err = render(
+            &Response::Error {
+                code: ErrorCode::Internal,
+                message: "boom".into(),
+            },
+            true,
+        );
+        let v: serde_json::Value = serde_json::from_str(&err.stdout).unwrap();
+        assert_eq!(v["type"], "error");
+        assert_eq!(err.code, 1);
+    }
+
+    #[test]
+    fn maps_route_command() {
+        use crate::base::cli::RouteAction;
+        assert_eq!(
+            to_request(&Command::Route {
+                action: RouteAction::Add {
+                    site: "portal".into(),
+                    prefix: "/api".into(),
+                    target: "api/index.php".into(),
+                },
+            })
+            .unwrap(),
+            Request::AddRouteRule {
+                site: "portal".into(),
+                prefix: "/api".into(),
+                target: "api/index.php".into(),
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Route {
+                action: RouteAction::Remove {
+                    site: "portal".into(),
+                    prefix: "/api".into(),
+                },
+            })
+            .unwrap(),
+            Request::RemoveRouteRule {
+                site: "portal".into(),
+                prefix: "/api".into(),
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Route {
+                action: RouteAction::List { site: None },
+            })
+            .unwrap(),
+            Request::ListRoutes
+        );
+        assert_eq!(
+            to_request(&Command::Route {
+                action: RouteAction::List {
+                    site: Some("portal".into())
+                },
+            })
+            .unwrap(),
+            Request::ListRoutes,
+            "the site filter is applied client-side, not on the wire"
+        );
+    }
+
+    #[test]
+    fn route_command_rejects_a_relative_prefix() {
+        use crate::base::cli::RouteAction;
+        assert!(to_request(&Command::Route {
+            action: RouteAction::Add {
+                site: "portal".into(),
+                prefix: "api".into(),
+                target: "api/index.php".into(),
+            },
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn renders_route_list_with_and_without_a_filter() {
+        let rules = vec![
+            kaarrot_ipc::base::RouteRuleEntry {
+                site: "portal".into(),
+                prefix: "/api".into(),
+                target: "api/index.php".into(),
+            },
+            kaarrot_ipc::base::RouteRuleEntry {
+                site: "spa".into(),
+                prefix: "/".into(),
+                target: "index.html".into(),
+            },
+        ];
+
+        let all = render_routes(&rules, None, false);
+        assert_eq!(all.code, 0);
+        assert!(all.stdout.contains("portal /api -> api/index.php"));
+        assert!(all.stdout.contains("spa / -> index.html"));
+
+        let one = render_routes(&rules, Some("Portal"), false);
+        assert!(one.stdout.contains("portal /api -> api/index.php"));
+        assert!(
+            !one.stdout.contains("spa"),
+            "the filter must be case-insensitive and exclusive"
+        );
+
+        let none = render_routes(&rules, Some("ghost"), false);
+        assert_eq!(none.stdout, "no routing rules configured for ghost");
+
+        let empty = render_routes(&[], None, false);
+        assert_eq!(empty.stdout, "no routing rules configured");
+    }
+
+    #[test]
+    fn maps_proxy_command() {
+        use crate::base::cli::ProxyAction;
+        assert_eq!(
+            to_request(&Command::Proxy {
+                action: ProxyAction::Add {
+                    first: "reverb".into(),
+                    second: "http://localhost:8080".into(),
+                    third: None,
+                },
+            })
+            .unwrap(),
+            Request::AddProxy {
+                name: "reverb".into(),
+                url: "http://localhost:8080".into(),
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Proxy {
+                action: ProxyAction::Add {
+                    first: "myapp".into(),
+                    second: "/app".into(),
+                    third: Some("http://127.0.0.1:8080".into()),
+                },
+            })
+            .unwrap(),
+            Request::AddProxyRule {
+                site: "myapp".into(),
+                prefix: "/app".into(),
+                url: "http://127.0.0.1:8080".into(),
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Proxy {
+                action: ProxyAction::Remove {
+                    target: "reverb".into(),
+                    prefix: None,
+                },
+            })
+            .unwrap(),
+            Request::RemoveProxy {
+                name: "reverb".into(),
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Proxy {
+                action: ProxyAction::Remove {
+                    target: "myapp".into(),
+                    prefix: Some("/app".into()),
+                },
+            })
+            .unwrap(),
+            Request::RemoveProxyRule {
+                site: "myapp".into(),
+                prefix: "/app".into(),
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Proxy {
+                action: ProxyAction::List,
+            })
+            .unwrap(),
+            Request::ListProxies
+        );
+        assert!(to_request(&Command::Proxy {
+            action: ProxyAction::Add {
+                first: "myapp".into(),
+                second: "app".into(),
+                third: Some("http://127.0.0.1:8080".into()),
+            },
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn format_proxies_lists_domains_only_for_a_customized_proxy() {
+        let plain = kaarrot_ipc::base::ProxyEntry {
+            name: "reverb".into(),
+            target: "http://127.0.0.1:8080".into(),
+            secure: false,
+            primary_domain: None,
+            domains: vec![],
+        };
+        assert_eq!(
+            format_proxies(std::slice::from_ref(&plain), &[]),
+            "Whole-host proxies:\n  reverb (http) -> http://127.0.0.1:8080"
+        );
+
+        let customized = kaarrot_ipc::base::ProxyEntry {
+            name: "account-dev".into(),
+            target: "http://127.0.0.1:48087".into(),
+            secure: true,
+            primary_domain: Some("custom-domain.test".into()),
+            domains: vec![
+                "account-dev.test".into(),
+                "custom-domain.test".into(),
+                "*.account-dev.test".into(),
+            ],
+        };
+        assert_eq!(
+            format_proxies(&[plain, customized], &[]),
+            "Whole-host proxies:\n  reverb (http) -> http://127.0.0.1:8080\n  \
+             account-dev (https) -> http://127.0.0.1:48087\n    domains: account-dev.test, \
+             custom-domain.test (primary), *.account-dev.test"
+        );
+    }
+
+    #[test]
+    fn format_proxies_marks_nothing_when_the_primary_is_the_apex() {
+        let apex_primary = kaarrot_ipc::base::ProxyEntry {
+            name: "account-dev".into(),
+            target: "http://127.0.0.1:48087".into(),
+            secure: false,
+            primary_domain: None,
+            domains: vec!["account-dev.test".into(), "custom-domain.test".into()],
+        };
+        assert_eq!(
+            format_proxies(std::slice::from_ref(&apex_primary), &[]),
+            "Whole-host proxies:\n  account-dev (http) -> http://127.0.0.1:48087\n    \
+             domains: account-dev.test, custom-domain.test"
+        );
+    }
+
+    #[test]
+    fn maps_services_command() {
+        assert_eq!(
+            to_request(&Command::Services).unwrap(),
+            Request::ListServices
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn maps_every_service_action() {
+        use crate::base::cli::ServiceAction;
+        assert_eq!(
+            to_request(&Command::Service {
+                action: ServiceAction::Available
+            })
+            .unwrap(),
+            Request::AvailableServices
+        );
+        assert_eq!(
+            to_request(&Command::Service {
+                action: ServiceAction::Install {
+                    service: "redis".into(),
+                    version: "8".into()
+                }
+            })
+            .unwrap(),
+            Request::InstallService {
+                service: "redis".into(),
+                version: "8".into()
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Service {
+                action: ServiceAction::ChangeVersion {
+                    service: "mysql".into(),
+                    version: "9.1.0".into()
+                }
+            })
+            .unwrap(),
+            Request::ChangeServiceVersion {
+                service: "mysql".into(),
+                version: "9.1.0".into()
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Service {
+                action: ServiceAction::Uninstall {
+                    service: "mariadb".into(),
+                    version: "11".into(),
+                    purge: true
+                }
+            })
+            .unwrap(),
+            Request::UninstallService {
+                service: "mariadb".into(),
+                version: "11".into(),
+                purge: true
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Service {
+                action: ServiceAction::Start {
+                    service: "redis".into()
+                }
+            })
+            .unwrap(),
+            Request::StartService {
+                service: "redis".into()
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Service {
+                action: ServiceAction::Stop {
+                    service: "redis".into()
+                }
+            })
+            .unwrap(),
+            Request::StopService {
+                service: "redis".into()
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Service {
+                action: ServiceAction::Restart {
+                    service: "redis".into()
+                }
+            })
+            .unwrap(),
+            Request::RestartService {
+                service: "redis".into()
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Service {
+                action: ServiceAction::SetPort {
+                    service: "redis".into(),
+                    port: 6380
+                }
+            })
+            .unwrap(),
+            Request::SetServicePort {
+                service: "redis".into(),
+                port: 6380
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Service {
+                action: ServiceAction::Logs {
+                    service: "mysql".into(),
+                    lines: 50
+                }
+            })
+            .unwrap(),
+            Request::ServiceLogs {
+                service: "mysql".into(),
+                lines: 50
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Service {
+                action: ServiceAction::Add {
+                    type_id: "reverb".into(),
+                    site: Some("blog".into()),
+                    port: Some(8081),
+                    version: None,
+                    autostart: Some(crate::base::cli::OnOff::Off),
+                }
+            })
+            .unwrap(),
+            Request::AddService {
+                type_id: "reverb".into(),
+                site: Some("blog".into()),
+                port: Some(8081),
+                version: None,
+                autostart: Some(false),
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Service {
+                action: ServiceAction::Remove {
+                    service: "reverb:blog".into(),
+                    purge: true,
+                }
+            })
+            .unwrap(),
+            Request::RemoveService {
+                service: "reverb:blog".into(),
+                purge: true,
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Service {
+                action: ServiceAction::SetAutostart {
+                    service: "redis".into(),
+                    state: crate::base::cli::OnOff::On,
+                }
+            })
+            .unwrap(),
+            Request::SetServiceAutostart {
+                service: "redis".into(),
+                enabled: true,
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Service {
+                action: ServiceAction::SetSite {
+                    service: "reverb:blog".into(),
+                    site: "shop".into(),
+                }
+            })
+            .unwrap(),
+            Request::SetServiceSite {
+                service: "reverb:blog".into(),
+                site: "shop".into(),
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Service {
+                action: ServiceAction::Overrides {
+                    service: "mysql".into()
+                }
+            })
+            .unwrap(),
+            Request::ServiceOverrides {
+                service: "mysql".into()
+            }
+        );
+    }
+
+    #[test]
+    fn maps_service_set_and_unset_to_a_single_entry_override_map() {
+        use crate::base::cli::ServiceAction;
+        assert_eq!(
+            to_request(&Command::Service {
+                action: ServiceAction::Set {
+                    service: "mysql".into(),
+                    key: "max_connections".into(),
+                    value: "500".into(),
+                }
+            })
+            .unwrap(),
+            Request::SetServiceOverrides {
+                service: "mysql".into(),
+                overrides: std::collections::BTreeMap::from([(
+                    "max_connections".to_string(),
+                    "500".to_string()
+                )]),
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Service {
+                action: ServiceAction::Unset {
+                    service: "mysql".into(),
+                    key: "max_connections".into(),
+                }
+            })
+            .unwrap(),
+            Request::SetServiceOverrides {
+                service: "mysql".into(),
+                overrides: std::collections::BTreeMap::from([(
+                    "max_connections".to_string(),
+                    String::new()
+                )]),
+            }
+        );
+    }
+
+    #[test]
+    fn service_set_refuses_a_reserved_key_in_either_spelling() {
+        use crate::base::cli::ServiceAction;
+        for key in ["bind-address", "bind_address"] {
+            match to_request(&Command::Service {
+                action: ServiceAction::Set {
+                    service: "mysql".into(),
+                    key: key.into(),
+                    value: "0.0.0.0".into(),
+                },
+            }) {
+                Err(ClientError::Usage(m)) => {
+                    assert!(m.contains("managed by Kaarrot"), "{key}: {m}");
+                    assert!(m.contains("loopback"), "{key}: {m}");
+                }
+                other => panic!("expected Usage error for {key}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn service_set_refuses_a_bad_shape_and_a_service_without_overrides() {
+        use crate::base::cli::ServiceAction;
+        match to_request(&Command::Service {
+            action: ServiceAction::Set {
+                service: "mysql".into(),
+                key: "1bad".into(),
+                value: "500".into(),
+            },
+        }) {
+            Err(ClientError::Usage(_)) => {}
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+        match to_request(&Command::Service {
+            action: ServiceAction::Set {
+                service: "mysql".into(),
+                key: "max_connections".into(),
+                value: "500 # evil".into(),
+            },
+        }) {
+            Err(ClientError::Usage(_)) => {}
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+        match to_request(&Command::Service {
+            action: ServiceAction::Set {
+                service: "meilisearch".into(),
+                key: "max_connections".into(),
+                value: "500".into(),
+            },
+        }) {
+            Err(ClientError::Usage(m)) => {
+                assert_eq!(m, "meilisearch does not support configuration overrides");
+            }
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+        match to_request(&Command::Service {
+            action: ServiceAction::Unset {
+                service: "reverb:blog".into(),
+                key: "max_connections".into(),
+            },
+        }) {
+            Err(ClientError::Usage(m)) => {
+                assert_eq!(m, "reverb:blog does not support configuration overrides");
+            }
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn maps_every_db_action() {
+        use crate::base::cli::DbAction;
+        assert_eq!(
+            to_request(&Command::Db {
+                action: DbAction::List {
+                    service: "mysql".into()
+                }
+            })
+            .unwrap(),
+            Request::ListDatabases {
+                service: "mysql".into()
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Db {
+                action: DbAction::Create {
+                    service: "mysql".into(),
+                    name: "app".into()
+                }
+            })
+            .unwrap(),
+            Request::CreateDatabase {
+                service: "mysql".into(),
+                name: "app".into()
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Db {
+                action: DbAction::Drop {
+                    service: "mysql".into(),
+                    name: "app".into()
+                }
+            })
+            .unwrap(),
+            Request::DropDatabase {
+                service: "mysql".into(),
+                name: "app".into()
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Db {
+                action: DbAction::Backup {
+                    service: "mysql".into(),
+                    name: "app".into(),
+                    path: PathBuf::from("dump.sql")
+                }
+            })
+            .unwrap(),
+            Request::BackupDatabase {
+                service: "mysql".into(),
+                name: "app".into(),
+                path: PathBuf::from("dump.sql")
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Db {
+                action: DbAction::Restore {
+                    service: "mysql".into(),
+                    name: "app".into(),
+                    path: PathBuf::from("dump.sql")
+                }
+            })
+            .unwrap(),
+            Request::RestoreDatabase {
+                service: "mysql".into(),
+                name: "app".into(),
+                path: PathBuf::from("dump.sql")
+            }
+        );
+    }
+
+    #[test]
+    fn maps_every_mail_action() {
+        use crate::base::cli::MailAction;
+        assert_eq!(
+            to_request(&Command::Mail {
+                action: MailAction::List
+            })
+            .unwrap(),
+            Request::ListMails
+        );
+        assert_eq!(
+            to_request(&Command::Mail {
+                action: MailAction::Show { id: "abc".into() }
+            })
+            .unwrap(),
+            Request::GetMail { id: "abc".into() }
+        );
+        assert_eq!(
+            to_request(&Command::Mail {
+                action: MailAction::Clear
+            })
+            .unwrap(),
+            Request::ClearMails
+        );
+    }
+
+    #[test]
+    fn install_php_rejects_bad_version() {
+        match to_request(&Command::Install {
+            target: crate::base::cli::InstallTarget::Php {
+                version: "not-a-version".into(),
+                legacy: false,
+            },
+        }) {
+            Err(ClientError::Usage(_)) => {}
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+        match to_request(&Command::Restart {
+            target: crate::base::cli::RestartTarget::Php {
+                version: Some("xx".into()),
+            },
+        }) {
+            Err(ClientError::Usage(_)) => {}
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+        match to_request(&Command::Uninstall {
+            target: Some(crate::base::cli::UninstallTarget::Php {
+                version: "xx".into(),
+            }),
+            yes: false,
+        }) {
+            Err(ClientError::Usage(_)) => {}
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+        match to_request(&Command::Update {
+            target: Some(crate::base::cli::UpdateTarget::Php {
+                version: Some("xx".into()),
+            }),
+            yes: false,
+            edge: false,
+            stable: false,
+            force: false,
+        }) {
+            Err(ClientError::Usage(_)) => {}
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unset_unknown_php_setting_is_usage_error() {
+        match to_request(&Command::Unset {
+            target: crate::base::cli::UnsetTarget::Php {
+                setting: "not_a_setting".into(),
+                only: None,
+            },
+        }) {
+            Err(ClientError::Usage(_)) => {}
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn root_rejects_bad_name() {
+        match to_request(&Command::Root {
+            name: "bad name".into(),
+            path: None,
+            auto: true,
+        }) {
+            Err(ClientError::Usage(_)) => {}
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn update_php_with_self_update_flags_each_error() {
+        for (yes, edge, stable, force) in [
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+        ] {
+            assert!(
+                matches!(
+                    to_request(&Command::Update {
+                        target: Some(crate::base::cli::UpdateTarget::Php { version: None }),
+                        yes,
+                        edge,
+                        stable,
+                        force,
+                    }),
+                    Err(ClientError::Usage(_))
+                ),
+                "flags y={yes} e={edge} s={stable} f={force} should be a usage error"
+            );
+        }
+    }
+
+    #[test]
+    fn bare_update_stable_flag_overrides_channel() {
+        assert_eq!(
+            to_request(&Command::Update {
+                target: None,
+                yes: false,
+                edge: false,
+                stable: true,
+                force: false,
+            })
+            .unwrap(),
+            Request::CheckUpdate {
+                channel: Some(Channel::Stable)
+            }
+        );
+    }
+
+    #[test]
+    fn local_only_commands_are_usage_errors() {
+        for cmd in [
+            Command::Uninstall {
+                target: None,
+                yes: false,
+            },
+            Command::Elevate { target: None },
+            Command::Unelevate { target: None },
+            Command::Elevate {
+                target: Some(crate::base::cli::ElevateTarget::Trust),
+            },
+            Command::Unelevate {
+                target: Some(crate::base::cli::ElevateTarget::Resolver),
+            },
+            Command::Path {
+                action: crate::base::cli::PathAction::Install,
+            },
+            Command::Coverage { args: vec![] },
+            Command::Exec {
+                site: None,
+                tool: crate::base::cli::ExecTool::Php,
+                args: vec![],
+            },
+            Command::Which {
+                tool: crate::base::cli::WhichTool::Php,
+                site: None,
+            },
+            Command::Mcp,
+            Command::Link {
+                name_or_path: None,
+                path: None,
+            },
+        ] {
+            match to_request(&cmd) {
+                Err(ClientError::Usage(_)) => {}
+                other => panic!("expected Usage error for {cmd:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn channel_from_flags_table() {
+        assert_eq!(channel_from_flags(true, false), Some(Channel::Edge));
+        assert_eq!(channel_from_flags(false, true), Some(Channel::Stable));
+        assert_eq!(channel_from_flags(false, false), None);
+        assert_eq!(channel_from_flags(true, true), Some(Channel::Edge));
+    }
+
+    fn service_status(installed: Vec<String>) -> ServiceStatus {
+        ServiceStatus {
+            service: "redis".into(),
+            display_name: "Redis".into(),
+            installed_versions: installed,
+            selected_version: None,
+            state: ServiceRunState::Running,
+            pid: Some(42),
+            listen: Some("127.0.0.1:6379".into()),
+            port: 6379,
+            enabled: true,
+            supports_databases: false,
+            type_id: String::new(),
+            site: None,
+            error: None,
+            supports_overrides: false,
+        }
+    }
+
+    #[test]
+    fn renders_services_table_and_states() {
+        let empty = render(&Response::Services { services: vec![] }, false);
+        assert_eq!(empty.stdout, "no services");
+        assert_eq!(empty.code, 0);
+
+        let installed = render(
+            &Response::Services {
+                services: vec![service_status(vec!["7".into(), "8".into()])],
+            },
+            false,
+        );
+        assert!(installed.stdout.contains("SERVICE\tSTATE\tPORT"));
+        assert!(installed.stdout.contains("redis\trunning\t6379"));
+        assert!(installed.stdout.contains("\t8\t"), "{}", installed.stdout);
+        assert!(installed.stdout.contains("7,8"));
+
+        let not_installed = render(
+            &Response::Services {
+                services: vec![service_status(vec![])],
+            },
+            false,
+        );
+        assert!(not_installed.stdout.contains("redis\tnot installed\t-\t-"));
+
+        let mut stopped = service_status(vec!["8".into()]);
+        stopped.state = ServiceRunState::Stopped;
+        stopped.selected_version = Some("8".into());
+        assert!(render(
+            &Response::Services {
+                services: vec![stopped]
+            },
+            false
+        )
+        .stdout
+        .contains("redis\tstopped"));
+
+        let mut failed = service_status(vec!["8".into()]);
+        failed.state = ServiceRunState::Failed;
+        assert!(render(
+            &Response::Services {
+                services: vec![failed]
+            },
+            false
+        )
+        .stdout
+        .contains("redis\tfailed"));
+    }
+
+    #[test]
+    fn renders_available_services() {
+        let empty = render(&Response::AvailableServices { services: vec![] }, false);
+        assert_eq!(empty.stdout, "no services available");
+
+        let listed = render(
+            &Response::AvailableServices {
+                services: vec![
+                    ServiceAvailability {
+                        service: "redis".into(),
+                        available: vec!["7".into(), "8".into()],
+                        installed: vec!["8".into()],
+                    },
+                    ServiceAvailability {
+                        service: "mysql".into(),
+                        available: vec![],
+                        installed: vec![],
+                    },
+                ],
+            },
+            false,
+        );
+        assert!(listed.stdout.contains("SERVICE\tAVAILABLE\tINSTALLED"));
+        assert!(listed.stdout.contains("redis\t7,8\t8"));
+        assert!(listed.stdout.contains("mysql\t-\t-"));
+    }
+
+    #[test]
+    fn renders_service_logs() {
+        let empty = render(&Response::ServiceLogs { lines: vec![] }, false);
+        assert_eq!(empty.stdout, "no log output");
+
+        let lines = render(
+            &Response::ServiceLogs {
+                lines: vec!["line one".into(), "line two".into()],
+            },
+            false,
+        );
+        assert_eq!(lines.stdout, "line one\nline two");
+        assert_eq!(lines.code, 0);
+    }
+
+    #[test]
+    fn renders_service_overrides() {
+        let empty = render(
+            &Response::ServiceOverrides {
+                overrides: std::collections::BTreeMap::new(),
+            },
+            false,
+        );
+        assert_eq!(empty.stdout, "no overrides");
+
+        let listed = render(
+            &Response::ServiceOverrides {
+                overrides: std::collections::BTreeMap::from([
+                    ("max_connections".to_string(), "500".to_string()),
+                    ("sql_mode".to_string(), "STRICT_ALL_TABLES".to_string()),
+                ]),
+            },
+            false,
+        );
+        assert_eq!(
+            listed.stdout,
+            "max_connections = 500\nsql_mode = STRICT_ALL_TABLES"
+        );
+        assert_eq!(listed.code, 0);
+    }
+
+    #[test]
+    fn renders_databases() {
+        let empty = render(&Response::Databases { databases: vec![] }, false);
+        assert_eq!(empty.stdout, "no databases");
+
+        let listed = render(
+            &Response::Databases {
+                databases: vec![
+                    kaarrot_ipc::base::DatabaseSummary { name: "app".into() },
+                    kaarrot_ipc::base::DatabaseSummary {
+                        name: "blog".into(),
+                    },
+                ],
+            },
+            false,
+        );
+        assert_eq!(listed.stdout, "app\nblog");
+    }
+
+    #[test]
+    fn renders_mail_list() {
+        let empty = render(&Response::Mails { mails: vec![] }, false);
+        assert_eq!(empty.stdout, "no captured emails");
+
+        let listed = render(
+            &Response::Mails {
+                mails: vec![
+                    kaarrot_ipc::base::MailSummary {
+                        id: "id1".into(),
+                        from: "a@example.com".into(),
+                        to: vec!["b@example.com".into()],
+                        subject: "hello\tthere\nworld".into(),
+                        date_epoch: 0,
+                        read: false,
+                    },
+                    kaarrot_ipc::base::MailSummary {
+                        id: "id2".into(),
+                        from: "c@example.com".into(),
+                        to: vec![],
+                        subject: String::new(),
+                        date_epoch: 0,
+                        read: false,
+                    },
+                ],
+            },
+            false,
+        );
+        assert!(listed.stdout.contains("ID\tFROM\tSUBJECT"));
+        assert!(listed
+            .stdout
+            .contains("id1\ta@example.com\thello there world"));
+        assert!(listed.stdout.contains("id2\tc@example.com\t(no subject)"));
+    }
+
+    #[test]
+    fn renders_mail_detail_body_variants() {
+        let base = kaarrot_ipc::base::MailDetail {
+            id: "id1".into(),
+            from: "a@example.com".into(),
+            to: vec!["b@example.com".into(), "c@example.com".into()],
+            subject: "Hi".into(),
+            date_epoch: 0,
+            headers: vec![],
+            html_body: None,
+            text_body: Some("plain body".into()),
+            attachments: vec![],
+        };
+        let text = render(
+            &Response::Mail {
+                mail: Box::new(base.clone()),
+            },
+            false,
+        );
+        assert!(text.stdout.contains("From:    a@example.com"));
+        assert!(text
+            .stdout
+            .contains("To:      b@example.com, c@example.com"));
+        assert!(text.stdout.contains("Subject: Hi"));
+        assert!(text.stdout.contains("plain body"));
+
+        let mut html_only = base.clone();
+        html_only.text_body = None;
+        html_only.html_body = Some("<p>hi</p>".into());
+        assert!(render(
+            &Response::Mail {
+                mail: Box::new(html_only)
+            },
+            false
+        )
+        .stdout
+        .contains("HTML-only message"));
+
+        let mut empty = base;
+        empty.text_body = None;
+        empty.html_body = None;
+        assert!(render(
+            &Response::Mail {
+                mail: Box::new(empty)
+            },
+            false
+        )
+        .stdout
+        .contains("(empty message)"));
+    }
+}

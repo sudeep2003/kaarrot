@@ -1,0 +1,38 @@
+[package]
+name = "kaarrot-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kaarrot-core.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+
+[dev-dependencies]
+kaarrot-tls.workspace = true
+kaarrot-depcheck.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+tempfile.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-pki-types.workspace = true
+time.workspace = true
+
+[lints]
+workspace = true

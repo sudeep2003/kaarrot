@@ -1,0 +1,484 @@
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+
+use kaarrot_ipc::base::{DatabaseSummary, ErrorCode, Response};
+use kaarrot_services::base::{database, version, ServiceRegistry, ServiceRunState, SqlEngine};
+
+use crate::base::services::resolve_version;
+use crate::base::state::DaemonState;
+
+pub async fn list(service_id: &str, state: &DaemonState) -> Response {
+    let ctx = match prepare(service_id, state).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    match run_client(&ctx, database::list_sql(ctx.engine)).await {
+        Ok(stdout) => match database::parse_db_list(ctx.engine, &stdout) {
+            Ok(names) => Response::Databases {
+                databases: names
+                    .into_iter()
+                    .map(|name| DatabaseSummary { name })
+                    .collect(),
+            },
+            Err(e) => internal(e),
+        },
+        Err(r) => r,
+    }
+}
+
+pub async fn create(service_id: &str, name: &str, state: &DaemonState) -> Response {
+    let ctx = match prepare(service_id, state).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if let Err(e) = database::validate_db_name(name) {
+        return invalid_name(&e.to_string());
+    }
+    match run_client(&ctx, &database::create_sql(ctx.engine, name)).await {
+        Ok(_) => Response::Ok,
+        Err(r) => r,
+    }
+}
+
+pub async fn drop(service_id: &str, name: &str, state: &DaemonState) -> Response {
+    let ctx = match prepare(service_id, state).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if let Err(e) = database::validate_existing_db_name(name) {
+        return invalid_name(&e.to_string());
+    }
+    if database::is_system_database(ctx.engine, name) {
+        return Response::Error {
+            code: ErrorCode::InvalidPath,
+            message: format!("refusing to drop the system database {name:?}"),
+        };
+    }
+    match run_client(&ctx, &database::drop_sql(ctx.engine, name)).await {
+        Ok(_) => Response::Ok,
+        Err(r) => r,
+    }
+}
+
+pub async fn backup(service_id: &str, name: &str, path: &Path, state: &DaemonState) -> Response {
+    let ctx = match prepare(service_id, state).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if let Err(e) = database::validate_existing_db_name(name) {
+        return invalid_name(&e.to_string());
+    }
+    let dump_bin = ctx.engine.dump_binary();
+    let dump_path = ctx.bin_dir.join(dump_bin);
+    if !dump_path.is_file() {
+        return internal(format!(
+            "this {} build does not include {dump_bin}",
+            ctx.display_name
+        ));
+    }
+    let args = database::dump_args(ctx.engine, &ctx.socket, ctx.port, name);
+
+    let tmp = tmp_sibling(path);
+    let mut file = match tokio::fs::File::create(&tmp).await {
+        Ok(f) => f,
+        Err(e) => return internal(format!("create {}: {e}", tmp.display())),
+    };
+
+    let mut child = match Command::new(&dump_path)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return internal(format!("run {}: {e}", dump_path.display()));
+        }
+    };
+
+    let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return internal("dump tool produced no stdio pipes");
+    };
+    let copy = async move {
+        let res = tokio::io::copy(&mut stdout, &mut file).await;
+        if res.is_ok() {
+            let _ = file.flush().await;
+        }
+        res
+    };
+    let (copy_res, stderr_buf, wait_res) = tokio::join!(copy, read_all(&mut stderr), child.wait());
+
+    let fail = |resp: Response| async {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        resp
+    };
+    let status = match wait_res {
+        Ok(s) => s,
+        Err(e) => return fail(internal(format!("await {dump_bin}: {e}"))).await,
+    };
+    if let Err(e) = copy_res {
+        return fail(internal(format!("write {}: {e}", tmp.display()))).await;
+    }
+    if !status.success() {
+        return fail(map_stderr(&stderr_buf)).await;
+    }
+    if let Err(e) = tokio::fs::rename(&tmp, path).await {
+        return fail(internal(format!("finalise {}: {e}", path.display()))).await;
+    }
+    Response::Ok
+}
+
+pub async fn restore(service_id: &str, name: &str, path: &Path, state: &DaemonState) -> Response {
+    let ctx = match prepare(service_id, state).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if let Err(e) = database::validate_existing_db_name(name) {
+        return invalid_name(&e.to_string());
+    }
+    if database::is_system_database(ctx.engine, name) {
+        return invalid_path(format!(
+            "refusing to restore over the system database {name:?}"
+        ));
+    }
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(f) => f,
+        Err(e) => return invalid_path(format!("open {}: {e}", path.display())),
+    };
+    let args = database::restore_args(ctx.engine, &ctx.socket, ctx.port, name);
+
+    let mut child = match Command::new(&ctx.client_path)
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return internal(format!("run {}: {e}", ctx.client_path.display())),
+    };
+
+    let (Some(mut stdin), Some(mut stderr)) = (child.stdin.take(), child.stderr.take()) else {
+        return internal("restore client produced no stdio pipes");
+    };
+    let feed = async move {
+        let res = tokio::io::copy(&mut file, &mut stdin).await;
+        let _ = stdin.shutdown().await;
+        res
+    };
+    let (feed_res, stderr_buf, wait_res) = tokio::join!(feed, read_all(&mut stderr), child.wait());
+
+    let status = match wait_res {
+        Ok(s) => s,
+        Err(e) => return internal(format!("await restore: {e}")),
+    };
+    if let Err(e) = feed_res {
+        return internal(format!("feed {}: {e}", path.display()));
+    }
+    if !status.success() {
+        return map_stderr(&stderr_buf);
+    }
+    Response::Ok
+}
+
+struct DbCtx {
+    engine: SqlEngine,
+    display_name: String,
+    bin_dir: PathBuf,
+    client_path: PathBuf,
+    socket: PathBuf,
+    port: u16,
+}
+
+async fn prepare(service_id: &str, state: &DaemonState) -> Result<DbCtx, Response> {
+    let Some(def) = ServiceRegistry::builtin().get(service_id) else {
+        return Err(Response::Error {
+            code: ErrorCode::NotFound,
+            message: format!("unknown service {service_id:?}"),
+        });
+    };
+    let Some(engine) = def.as_database() else {
+        return Err(Response::Error {
+            code: ErrorCode::InvalidPath,
+            message: format!("{} does not host SQL databases", def.display_name()),
+        });
+    };
+    let client = engine.client_binary();
+
+    let configured = {
+        let cfg = state.config.lock().await;
+        cfg.services
+            .instances
+            .get(def.id())
+            .and_then(|i| i.version.clone())
+    };
+    let ver = resolve_version(&def, configured.as_deref(), &state.dirs)?;
+    let bin_dir = version::install_dir(&state.dirs, def.id(), &ver).join("bin");
+    let client_path = bin_dir.join(client);
+    if !client_path.is_file() {
+        return Err(Response::Error {
+            code: ErrorCode::Internal,
+            message: format!(
+                "this {} build does not include {client}",
+                def.display_name()
+            ),
+        });
+    }
+
+    let running = {
+        let mut mgr = state.service_manager.lock().await;
+        mgr.snapshots()
+            .into_iter()
+            .any(|s| s.service == def.id() && s.state == ServiceRunState::Running)
+    };
+    if !running {
+        return Err(Response::Error {
+            code: ErrorCode::Internal,
+            message: format!(
+                "start {} first - managing databases needs a running server",
+                def.id()
+            ),
+        });
+    }
+
+    let port = {
+        let cfg = state.config.lock().await;
+        cfg.services
+            .instances
+            .get(def.id())
+            .and_then(|i| i.port)
+            .unwrap_or(def.default_port())
+    };
+    Ok(DbCtx {
+        engine,
+        display_name: def.display_name().to_owned(),
+        bin_dir,
+        client_path,
+        socket: version::socket_path(&state.dirs, def.id()),
+        port,
+    })
+}
+
+async fn run_client(ctx: &DbCtx, sql: &str) -> Result<String, Response> {
+    let args = database::client_args(ctx.engine, &ctx.socket, ctx.port, sql);
+    let output = Command::new(&ctx.client_path)
+        .args(&args)
+        .output()
+        .await
+        .map_err(|e| internal(format!("run {}: {e}", ctx.client_path.display())))?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    Err(map_stderr(&output.stderr))
+}
+
+async fn read_all<R: AsyncReadExt + Unpin>(reader: &mut R) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let _ = reader.read_to_end(&mut buf).await;
+    buf
+}
+
+fn tmp_sibling(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_default();
+    name.push(".kaarrot-part");
+    path.with_file_name(name)
+}
+
+fn map_stderr(stderr: &[u8]) -> Response {
+    let stderr = String::from_utf8_lossy(stderr);
+    let detail = stderr
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("the database client exited with an error")
+        .to_owned();
+    Response::Error {
+        code: classify(&detail),
+        message: detail,
+    }
+}
+
+fn internal(message: impl Into<String>) -> Response {
+    Response::Error {
+        code: ErrorCode::Internal,
+        message: message.into(),
+    }
+}
+
+fn invalid_path(message: impl Into<String>) -> Response {
+    Response::Error {
+        code: ErrorCode::InvalidPath,
+        message: message.into(),
+    }
+}
+
+fn classify(detail: &str) -> ErrorCode {
+    let d = detail.to_ascii_lowercase();
+    if d.contains("already exists") || d.contains("database exists") {
+        ErrorCode::AlreadyExists
+    } else if d.contains("does not exist")
+        || d.contains("doesn't exist")
+        || d.contains("unknown database")
+    {
+        ErrorCode::NotFound
+    } else {
+        ErrorCode::Internal
+    }
+}
+
+fn invalid_name(detail: &str) -> Response {
+    Response::Error {
+        code: ErrorCode::InvalidPath,
+        message: detail.to_owned(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::base::test_support::state_in;
+
+    fn err_parts(r: Response) -> (ErrorCode, String) {
+        match r {
+            Response::Error { code, message } => (code, message),
+            other => panic!("expected Response::Error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_rejects_unknown_service() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        let (code, msg) = err_parts(list("nonsense", &state).await);
+        assert_eq!(code, ErrorCode::NotFound);
+        assert!(msg.contains("nonsense"));
+    }
+
+    #[tokio::test]
+    async fn prepare_rejects_non_sql_engine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        let (code, msg) = err_parts(list("redis", &state).await);
+        assert_eq!(code, ErrorCode::InvalidPath);
+        assert!(msg.contains("does not host SQL databases"));
+    }
+
+    #[tokio::test]
+    async fn prepare_errors_when_engine_not_installed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        let (code, _) = err_parts(list("mysql", &state).await);
+        assert_eq!(code, ErrorCode::NotFound);
+    }
+
+    #[tokio::test]
+    async fn every_db_op_propagates_prepare_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        let p = std::path::Path::new("/tmp/x.sql");
+        assert_eq!(
+            err_parts(create("mysql", "blog", &state).await).0,
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            err_parts(drop("mysql", "blog", &state).await).0,
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            err_parts(backup("mysql", "blog", p, &state).await).0,
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            err_parts(restore("mysql", "blog", p, &state).await).0,
+            ErrorCode::NotFound
+        );
+    }
+
+    #[test]
+    fn classify_maps_already_exists() {
+        assert_eq!(
+            classify("ERROR 1007: Can't create database 'x'; database exists"),
+            ErrorCode::AlreadyExists,
+            "MySQL's duplicate-database phrasing maps to AlreadyExists"
+        );
+        assert_eq!(
+            classify("database \"foo\" already exists"),
+            ErrorCode::AlreadyExists
+        );
+        assert_eq!(classify("Already Exists"), ErrorCode::AlreadyExists);
+    }
+
+    #[test]
+    fn classify_maps_not_found_variants() {
+        assert_eq!(
+            classify("database \"foo\" does not exist"),
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            classify("ERROR 1008: Can't drop database 'x'; doesn't exist"),
+            ErrorCode::NotFound
+        );
+        assert_eq!(classify("Unknown database 'bar'"), ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn classify_defaults_to_internal() {
+        assert_eq!(classify("some other failure"), ErrorCode::Internal);
+        assert_eq!(classify(""), ErrorCode::Internal);
+    }
+
+    #[test]
+    fn tmp_sibling_appends_part_suffix() {
+        let p = Path::new("/tmp/dumps/blog.sql");
+        let sib = tmp_sibling(p);
+        assert_eq!(sib, Path::new("/tmp/dumps/blog.sql.kaarrot-part"));
+        assert_eq!(sib.parent(), p.parent());
+    }
+
+    #[test]
+    fn tmp_sibling_handles_pathless_name() {
+        let sib = tmp_sibling(Path::new("/"));
+        assert!(sib.to_string_lossy().ends_with(".kaarrot-part"));
+    }
+
+    #[test]
+    fn map_stderr_uses_first_non_empty_trimmed_line() {
+        let (code, msg) = err_parts(map_stderr(
+            b"\n   \n  ERROR: database \"x\" already exists  \nignored second line\n",
+        ));
+        assert_eq!(msg, "ERROR: database \"x\" already exists");
+        assert_eq!(code, ErrorCode::AlreadyExists);
+    }
+
+    #[test]
+    fn map_stderr_empty_falls_back_to_default_message() {
+        let (code, msg) = err_parts(map_stderr(b""));
+        assert_eq!(msg, "the database client exited with an error");
+        assert_eq!(code, ErrorCode::Internal);
+    }
+
+    #[test]
+    fn map_stderr_lossy_decodes_invalid_utf8() {
+        let (_code, msg) = err_parts(map_stderr(&[0xff, 0xfe, b'\n']));
+        assert!(!msg.is_empty());
+    }
+
+    #[test]
+    fn constructors_set_expected_codes() {
+        assert_eq!(err_parts(internal("boom")).0, ErrorCode::Internal);
+        assert_eq!(err_parts(invalid_path("nope")).0, ErrorCode::InvalidPath);
+        let (code, msg) = err_parts(invalid_name("bad name"));
+        assert_eq!(code, ErrorCode::InvalidPath);
+        assert_eq!(msg, "bad name");
+    }
+}

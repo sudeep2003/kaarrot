@@ -1,0 +1,20 @@
+[package]
+name = "kaarrot-update"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure release-channel selection, artifact choice and signature verification for self-update."
+
+[dependencies]
+semver.workspace = true
+sha2.workspace = true
+minisign-verify.workspace = true
+hex.workspace = true
+
+[features]
+pacman = []
+rpm = []
+
+[lints]
+workspace = true

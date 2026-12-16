@@ -1,0 +1,36 @@
+[package]
+name = "kaarrot-services"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kaarrot-core.workspace = true
+kaarrot-platform.workspace = true
+kaarrot-db.workspace = true
+kaarrot-binaries.workspace = true
+kaarrot-vhost.workspace = true
+kaarrot-php.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+sysinfo.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+kaarrot-ipc.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["full"] }
+async-trait.workspace = true
+
+[lints]
+workspace = true

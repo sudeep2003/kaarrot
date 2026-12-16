@@ -1,0 +1,58 @@
+name: Registry links
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: registry-links
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TITLE: Binary download links need attention
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Check the links
+        id: links
+        continue-on-error: true
+        run: node scripts/check-registry-links.mjs | tee report.txt
+
+      - name: Open, update or close the issue
+        run: |
+          issue="$(gh issue list --state open --search "in:title \"$TITLE\"" --json number --jq '.[0].number // empty')"
+          if [ "${{ steps.links.outcome }}" = "success" ]; then
+            [ -z "$issue" ] || gh issue close "$issue" --comment "All links work again."
+            exit 0
+          fi
+          {
+            echo "The daily check found download links in \`apps/registry/public/binaries.json\` that no longer work."
+            echo "Bump the affected pins, re-sign the list and deploy it."
+            echo
+            echo '```'
+            cat report.txt
+            echo '```'
+            echo
+            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > body.md
+          if [ -n "$issue" ]; then
+            gh issue edit "$issue" --body-file body.md
+          else
+            gh issue create --title "$TITLE" --body-file body.md
+          fi
+          exit 1
